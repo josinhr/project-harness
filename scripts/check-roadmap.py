@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Check that a ROADMAP.md follows the checklist format of ROADMAP_TEMPLATE.md.
 
+A file without blocks or tasks that leads to another file or address is also valid: it says
+that the roadmap lives there. It needs a link, an address or a path in backticks.
+
 Python 3.11+ standard library only. Works on Linux, macOS and Windows.
 
 Usage:
@@ -16,6 +19,8 @@ from pathlib import Path
 
 CONVENTION = "ROADMAP_TEMPLATE.md"
 TASK_RE = re.compile(r"^- \[(x| )\] \S+")
+# A Markdown link, an address, or a path in backticks
+PLACE_RE = re.compile(r"\]\([^)\s]+\)|https?://\S+|`[^`\s]*/[^`\s]*`")
 CANDIDATE_PATHS = ("docs/ROADMAP.md", "ROADMAP.md")
 
 
@@ -25,6 +30,13 @@ def find_roadmap(repo_root: Path) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def find_pointer(lines: list[str]) -> str | None:
+    """The place where the roadmap lives, if the file has no blocks or tasks and names one."""
+    if any(re.match(r"\s*(##|[-*+] \[)", line) for line in lines):
+        return None
+    return next((match.group(0) for line in lines if (match := PLACE_RE.search(line))), None)
 
 
 def validate_roadmap(path: Path) -> list[str]:
@@ -37,6 +49,9 @@ def validate_roadmap(path: Path) -> list[str]:
             f"{display}: line 1 must be '# Roadmap — <name>'. "
             f"What to do: start the file with '# Roadmap — <project>'. Convention: {CONVENTION}"
         )
+
+    if find_pointer(lines):
+        return errors
 
     blocks = 0
     tasks = 0
@@ -110,7 +125,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] {err}", file=sys.stderr)
         return 1
 
-    print(f"[OK] {target.as_posix()} follows the ROADMAP.md format")
+    place = find_pointer(target.read_text(encoding="utf-8").splitlines())
+    if place:
+        print(f"[OK] {target.as_posix()} has no tasks and points to another place: {place.strip('[]()`')}")
+    else:
+        print(f"[OK] {target.as_posix()} follows the ROADMAP.md format")
     return 0
 
 

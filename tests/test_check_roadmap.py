@@ -37,6 +37,21 @@ class TestCheckScriptsParity(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertNotIn("\\", res.stdout)
 
+    def test_a_roadmap_may_point_to_another_place(self):
+        cases = (
+            ("The roadmap lives in `~/tracker/demo/ROADMAP.md`.\n", 0),
+            ("See [the board](https://example.com/board).\n", 0),
+            ("Nothing here yet.\n", 1),
+            ("See https://example.com\n\n- [ ] forgotten task\n", 1),
+            ("See https://example.com\n\n## Empty block\n", 1),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "ROADMAP.md"
+                path.write_text("# Roadmap — demo\n\n" + body, encoding="utf-8")
+                res = subprocess.run([sys.executable, str(CHECK_ROADMAP), str(path)], capture_output=True, text=True)
+                self.assertEqual(res.returncode, expected, res.stdout + res.stderr)
+
     def test_check_harness_passes_on_project_harness_repo(self):
         self.assertTrue(CHECK_HARNESS.is_file(), "Missing scripts/check-harness.py")
         res = subprocess.run(

@@ -57,6 +57,17 @@ class TestSkillsContract(unittest.TestCase):
             m_ver = re.search(r'(?m)^\s+version:\s*"([^"]+)"\s*$', raw_block)
             self.assertIsNotNone(m_ver, f"metadata.version must be quoted string in {name}")
 
+    def test_skills_are_only_text(self):
+        """Some tools run commands from these keys and from !`command`, so skills do not use them."""
+        for path in sorted([*SKILLS_DIR.rglob("*"), *(REPO / "templates").rglob("*")]):
+            self.assertFalse(path.is_symlink(), f"{path} is a link")
+            if path.is_file():
+                text = path.read_text(encoding="utf-8")
+                self.assertNotRegex(text, r"!`|(?m:^```!)", f"{path} runs a command when it loads")
+                if path.name == "SKILL.md":
+                    fm, _ = parse_frontmatter(text)
+                    self.assertFalse({"hooks", "allowed-tools"} & fm.keys(), f"{path} asks for permissions")
+
     def test_skills_sh_json_groups_all_skills(self):
         manifest = REPO / "skills.sh.json"
         self.assertTrue(manifest.is_file(), "Missing skills.sh.json")

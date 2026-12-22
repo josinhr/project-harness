@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -20,9 +21,10 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
-HARNESS_VERSION = "3.2"
+HARNESS_VERSION = "3.3"
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_SRC = HARNESS_ROOT / ".agents" / "skills"
 TEMPLATES_SRC = HARNESS_ROOT / "templates"
@@ -40,6 +42,7 @@ BLOCK_RE = re.compile(re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END), 
 POLICY_RE = re.compile(r"(\*\*Plan closure policy:\*\* )`([^`\n]*)`")
 CACHE_PARTS = {"__pycache__", ".pytest_cache", ".DS_Store"}
 CACHE_SUFFIXES = {".pyc", ".pyo"}
+BLANK_CHARS = set("\u115f\u1160\u2800\u3164\uffa0")  # Python calls them printable, but nothing is drawn
 KEPT = "edited locally or not installed by this script; kept"
 
 
@@ -82,6 +85,44 @@ def hash_directory(directory: Path) -> str:
 def copy_directory(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*CACHE_PARTS, "*.pyc", "*.pyo"))
+
+
+def visible(line: str) -> str:
+    """Write invisible, combining and control characters as escapes: they could hide text or fake the output."""
+
+    def drawn(c: str) -> bool:
+        return c == "\t" or (c.isprintable() and c not in BLANK_CHARS and not unicodedata.category(c).startswith("M"))
+
+    return "".join(c if drawn(c) else c.encode("unicode_escape", "backslashreplace").decode("ascii") for c in line)
+
+
+def file_diff(rel: str, before: bytes | None, after: bytes | None) -> str:
+    """What changes in a file (None: it does not exist). Never empty when something changes."""
+    old, new = ((data or b"").replace(b"\r\n", b"\n") for data in (before, after))
+    if old == new and (before is None) == (after is None):
+        return ""
+    title = f"--- now/{visible(rel)}\n+++ new/{visible(rel)}"
+    try:
+        # Only "\n" separates lines here; other separators are shown as escapes.
+        lines = [text.decode("utf-8").split("\n") if text else [] for text in (old, new)]
+    except UnicodeDecodeError:
+        return f"{title}\n(not text: {len(old)} -> {len(new)} bytes, new sha256 {hashlib.sha256(new).hexdigest()})"
+    body = [visible(line) for line in list(difflib.unified_diff(*lines, lineterm=""))[2:]]
+    return "\n".join([title, *(body or ["(empty file)"])])
+
+
+def directory_diff(rel: str, before: Path, after: Path) -> list[str]:
+    def files(directory: Path) -> dict[str, bytes]:
+        found = ((p.relative_to(directory), p) for p in directory.rglob("*") if p.is_file())
+        return {
+            name.as_posix(): p.read_bytes()
+            for name, p in found
+            if not CACHE_PARTS & set(name.parts) and name.suffix not in CACHE_SUFFIXES
+        }
+
+    old, new = files(before) if before.is_dir() else {}, files(after)
+    diffs = (file_diff(f"{rel}/{name}", old.get(name), new.get(name)) for name in sorted(old.keys() | new.keys()))
+    return [d for d in diffs if d]
 
 
 def build_agents_block(plan_close: str = "archive") -> str:
@@ -127,6 +168,12 @@ def is_git_tracked(repo: Path, rel: str) -> bool:
     return git(repo, "ls-files", "--error-unmatch", "--", rel) is not None
 
 
+def source_commit() -> str | None:
+    """Commit of this copy of the harness ("-dirty" if it has local changes), or None without Git."""
+    commit = git(HARNESS_ROOT, "rev-parse", "--verify", "HEAD") if is_git_root(HARNESS_ROOT) else None
+    return f"{commit}-dirty" if commit and git(HARNESS_ROOT, "status", "--porcelain") else commit
+
+
 def exclude_file(repo: Path) -> Path:
     raw = git(repo, "rev-parse", "--git-path", "info/exclude")
     if not raw:
@@ -162,10 +209,13 @@ def read_manifest(path: Path) -> dict:
     return data
 
 
-def check_paths(repo: Path) -> None:
+def check_paths(repo: Path, adapters: list[str]) -> None:
     """Refuse to write through links that lead out of the repository."""
     folders = (".agents", SKILLS_REL, TEMPLATES_REL, PLANS_REL)
-    for rel in (*folders, ".claude", ".cursor", ".github", "AGENTS.md", "AGENTS.local.md"):
+    parents = [".claude"]
+    parents += [".cursor", ".cursor/rules"] if "cursor" in adapters else []
+    parents += [".github"] if "copilot" in adapters else []
+    for rel in (*folders, *parents, MANIFEST_REL, "AGENTS.md", "AGENTS.local.md"):
         path = repo / rel
         if not path.resolve().is_relative_to(repo.resolve()):
             raise ValueError(f"{rel} points outside the repository")
@@ -231,7 +281,10 @@ def adopt_repo(
         raise ValueError(f"Invalid mode: {mode!r}")
     if plan_close not in (None, *PLAN_CLOSE):
         raise ValueError(f"Invalid plan_close policy: {plan_close!r}")
-    check_paths(target_repo)
+    check_paths(target_repo, adapters or [])
+    for source in (HARNESS_ROOT / "AGENTS.md", SKILLS_SRC.parent, SKILLS_SRC, TEMPLATES_SRC):
+        if link := next((p for p in (source, *source.rglob("*")) if p.is_symlink()), None):
+            raise ValueError(f"{link} is a link. This copy of the harness has been altered")
 
     manifest_path = target_repo / MANIFEST_REL
     installed = manifest_path.is_file()
@@ -260,6 +313,7 @@ def adopt_repo(
         "skipped": [],
         "conflicts": [],
         "excluded": [],
+        "diff": [],
     }
     created_paths: list[str] = []
     block = build_agents_block(plan_close or "archive")
@@ -283,6 +337,7 @@ def adopt_repo(
         else:
             source = to_lf(read_text(HARNESS_ROOT / "AGENTS.md"))
             text = BLOCK_RE.sub(lambda _: block, source, count=1)
+        actions["diff"].append(file_diff(rules_rel, None, text.encode("utf-8")))
         if not dry_run:
             write_text(rules, text)
         actions["created"].append(rules_rel)
@@ -321,8 +376,10 @@ def adopt_repo(
                 actions["conflicts"].append(f"{rules_rel} (block {KEPT})")
             elif new_block == current:
                 actions["skipped"].append(f"{rules_rel} (block already present)")
-        if new_content != content and not dry_run:
-            write_text(rules, new_content)
+        if new_content != content:
+            actions["diff"].append(file_diff(rules_rel, content.encode("utf-8"), new_content.encode("utf-8")))
+            if not dry_run:
+                write_text(rules, new_content)
 
     # 2. Skills and templates, recorded by SHA-256
     skills = {k: v for k, v in (old.get("skills") or {}).items()}
@@ -338,6 +395,7 @@ def adopt_repo(
             actions["skipped"].append(f"{rel} (already exists; kept)")
             continue
         if not dst.exists():
+            actions["diff"] += directory_diff(rel, dst, src)
             if not dry_run:
                 copy_directory(src, dst)
             actions["created"].append(rel)
@@ -351,6 +409,7 @@ def adopt_repo(
             elif not update:
                 actions["skipped"].append(f"{rel} (already exists)")
             elif current_sha == known_sha:
+                actions["diff"] += directory_diff(rel, dst, src)
                 if not dry_run:
                     shutil.rmtree(dst)
                     copy_directory(src, dst)
@@ -389,14 +448,19 @@ def adopt_repo(
             continue
         if dst.parent != target_repo and any(p.exists() and not p.is_dir() for p in dst.parents):
             raise ValueError(f"Cannot create {rel}: part of its path is a file")
+        actions["diff"].append(file_diff(rel, None, body.encode("utf-8")))
         if not dry_run:
             write_text(dst, body)
         actions["created"].append(rel)
         created_paths.append(rel)
 
-    # 5. Manifest
+    # 5. Manifest. The commit is the last one that wrote something here.
+    commit = old.get("source_commit")
+    if actions["diff"] or (update and old.get("harness_version") != HARNESS_VERSION):
+        commit = source_commit()
     manifest = {
         "harness_version": HARNESS_VERSION if update or not installed else old.get("harness_version"),
+        **({"source_commit": commit} if commit else {}),
         "mode": mode,
         "block_sha256": block_sha,
         "skills": dict(sorted(skills.items())),
@@ -437,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
         help="What to do with finished plans (default: the policy already set, else archive)",
     )
     parser.add_argument("--update", action="store_true", help="Bring new versions of whatever has no local edits")
-    parser.add_argument("--dry-run", action="store_true", help="Show what would change without writing")
+    parser.add_argument("--dry-run", action="store_true", help="Show what would change, with the text, without writing")
     args = parser.parse_args(argv)
 
     try:
@@ -453,10 +517,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 1
 
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")  # consoles that are not UTF-8
     prefix = "[DRY-RUN] " if args.dry_run else ""
+    diffs = actions.pop("diff")
     for key, items in actions.items():
         for item in items:
-            print(f"{prefix}[{key.upper()}] {item}")
+            print(f"{prefix}[{key.upper()}] {visible(item)}")
+    if args.dry_run and diffs:
+        print("\nYour agents will follow this text. Read it before you install it:\n")
+        print("\n\n".join(diffs))
     return 0
 
 

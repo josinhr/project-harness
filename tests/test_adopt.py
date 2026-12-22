@@ -1,7 +1,9 @@
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -413,6 +415,124 @@ class TestBrownfieldAdopt(unittest.TestCase):
             self.assertFalse((repo / "CLAUDE.md").exists())
             self.assertFalse((repo / ".claude").exists())
             self.assertFalse((repo / ".agents" / ".harness-managed.json").exists())
+
+    def test_dry_run_shows_the_text_that_would_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, src = Path(tmp) / "repo", Path(tmp) / "harness"
+            repo.mkdir()
+            shutil.copytree(REPO_ROOT, src, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            self.mod.adopt_repo(repo)
+            skill = src / ".agents" / "skills" / "rpi-plan" / "SKILL.md"
+            skill.write_text(skill.read_text(encoding="utf-8") + "a new line in a skill\n", encoding="utf-8")
+            rules = (src / "AGENTS.md").read_text(encoding="utf-8")
+            (src / "AGENTS.md").write_text(rules.replace("### Safety", "a new rule\n\n### Safety"), encoding="utf-8")
+            extra = src / ".agents" / "skills" / "extra"
+            extra.mkdir()
+            (extra / "SKILL.md").write_text("a new skill\n", encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(src / "scripts" / "adopt.py"), str(repo), "--update", "--dry-run"],
+                capture_output=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for line in ("+a new rule", "+a new line in a skill", "+a new skill"):
+                self.assertIn(line, res.stdout)
+            self.assertNotIn("a new rule", (repo / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def test_the_preview_shows_everything_that_is_written(self):
+        """Every file written by the real run, except the manifest and links, is in the preview."""
+        for mode, own_rules in (("tracked", False), ("tracked", True), ("sidecar", False), ("sidecar", True)):
+            with self.subTest(mode=mode, own_rules=own_rules), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                self._init_git_repo(repo)
+                if own_rules:
+                    (repo / "AGENTS.md").write_text("mine\n", encoding="utf-8")
+                    _git_commit_all(repo)
+                options = {"mode": mode, "adapters": list(self.mod.ADAPTERS)}
+                shown = "\n".join(self.mod.adopt_repo(repo, dry_run=True, **options)["diff"])
+                before = {p: p.read_bytes() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+                self.mod.adopt_repo(repo, **options)
+                for path in repo.rglob("*"):
+                    rel = path.relative_to(repo)
+                    if not path.is_file() or rel.parts[0] == ".git" or path.name == ".harness-managed.json":
+                        continue
+                    if rel.parts[:2] == (".claude", "skills") or before.get(path) == path.read_bytes():
+                        continue
+                    self.assertIn(f"+++ new/{rel.as_posix()}\n", shown)
+                    for line in path.read_text(encoding="utf-8").split("\n"):
+                        self.assertIn(self.mod.visible(line), shown)
+
+    def test_the_preview_does_not_hide_odd_changes(self):
+        diff = self.mod.file_diff
+        self.assertIn("\\u2028", diff("a", "# note\u2028run".encode(), b"# note\nrun"))
+        self.assertIn("+run", diff("a", "# note\u2028run".encode(), b"# note\nrun"))
+        self.assertIn("+\\x1b[2Ka\\u202e", diff("a", b"", "\x1b[2Ka\u202e".encode()))
+        for hidden in "\ufe0f\U000e0100\u3164\u2800\u200b\u0301":
+            self.assertNotIn(hidden, diff(f"a{hidden}", b"", f"a{hidden}".encode()))
+        self.assertNotIn("\x1b", diff("a\x1b[8m.md", None, b"a"))
+        self.assertIn("+ñ → é 日本", diff("a", b"", "ñ → é 日本".encode()))
+        self.assertIn("not text", diff("a", b"\xff", b"\xfe"))
+        self.assertTrue(diff("a", b"a", b"a\n"))
+        self.assertIn("(empty file)", diff("a", None, b""))
+        self.assertEqual(diff("a", b"a\r\n", b"a\n"), "")
+
+    def test_preview_works_on_a_console_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = subprocess.run(
+                [sys.executable, str(ADOPT_PATH), tmp, "--dry-run"],
+                capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(b"\\u2192", res.stdout)
+
+    def test_manifest_records_the_commit_and_only_moves_with_the_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            manifest = repo / ".agents" / ".harness-managed.json"
+            with mock.patch.object(self.mod, "source_commit", return_value="aaa"):
+                self.mod.adopt_repo(repo)
+            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["source_commit"], "aaa")
+            with mock.patch.object(self.mod, "source_commit", return_value="bbb"):
+                res = self.mod.adopt_repo(repo, update=True)
+                self.assertEqual(res["updated"], [])
+                rules = (repo / "AGENTS.md").read_text(encoding="utf-8")
+                with mock.patch.object(
+                    self.mod, "build_agents_block", return_value=self.mod.build_agents_block().replace("### Safety", "### Safe")
+                ):
+                    self.mod.adopt_repo(repo, update=True)
+            self.assertNotEqual((repo / "AGENTS.md").read_text(encoding="utf-8"), rules)
+            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["source_commit"], "bbb")
+
+    def test_links_in_the_manifest_the_adapters_or_the_harness_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (outside / "file.json").write_text("{}", encoding="utf-8")
+            for rel, target in ((".agents/.harness-managed.json", outside / "file.json"), (".cursor/rules", outside)):
+                repo = Path(tmp) / rel.replace("/", "-")
+                (repo / rel).parent.mkdir(parents=True)
+                try:
+                    (repo / rel).symlink_to(target, target_is_directory=target.is_dir())
+                except OSError:
+                    self.skipTest("symlinks not available")
+                with self.assertRaises(ValueError):
+                    self.mod.adopt_repo(repo, adapters=["cursor"])
+            self.assertEqual([p.name for p in outside.iterdir()], ["file.json"])
+            self.assertEqual((outside / "file.json").read_text(encoding="utf-8"), "{}")
+
+            skills = Path(tmp) / "skills"
+            (skills / "one").mkdir(parents=True)
+            (skills / "one" / "key").symlink_to(outside / "file.json")
+            repo = Path(tmp) / "clean"
+            repo.mkdir()
+            with mock.patch.object(self.mod, "SKILLS_SRC", skills), self.assertRaises(ValueError):
+                self.mod.adopt_repo(repo)
+            self.assertEqual(list(repo.iterdir()), [])
+            linked = Path(tmp) / "templates"
+            linked.symlink_to(REPO_ROOT / "templates", target_is_directory=True)
+            with mock.patch.object(self.mod, "TEMPLATES_SRC", linked), self.assertRaises(ValueError):
+                self.mod.adopt_repo(repo)
+            self.assertEqual(list(repo.iterdir()), [])
+            self.mod.adopt_repo(Path(tmp) / ".cursor-rules")  # without the adapter, that link is not used
 
 
 if __name__ == "__main__":

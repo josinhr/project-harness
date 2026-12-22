@@ -2,7 +2,18 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [3.2] - Unreleased
+## [3.3] - 2026-12-22
+
+### Added
+- `--dry-run` prints every text that would be written or changed, not only the file names. Invisible characters are shown as escapes.
+- The manifest records the last commit of the harness that wrote something in the repository.
+- A `ROADMAP.md` may point to another file or tool. The rules tell agents to follow it, and `check-roadmap.py` accepts it.
+
+### Fixed
+- `adopt.py` refuses two more links that lead out of the repository: the manifest and, with the Cursor adapter, `.cursor/rules`.
+- `adopt.py` stops if its own skills or templates contain links.
+
+## [3.2] - 2026-12-22
 
 First public version. Earlier versions were private.
 

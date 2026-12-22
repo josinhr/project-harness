@@ -16,7 +16,7 @@ Small, obvious changes do not need a plan. The skills are in `.agents/skills/`.
 
 ### Documentation (`project-doc`)
 
-- `docs/ROADMAP.md` (or `ROADMAP.md`): checklist format of `ROADMAP_TEMPLATE.md`, so that people and scripts read progress the same way.
+- `docs/ROADMAP.md` (or `ROADMAP.md`): checklist format of `ROADMAP_TEMPLATE.md`, so that people and scripts read progress the same way. If it only points to another place, progress lives there: follow it, and do not start a second checklist here.
 - `docs/BUGS.md`: reproducible bugs, open and fixed.
 - `docs/CHANGELOG.md`: verified changes and architectural decisions.
 

@@ -64,7 +64,18 @@ Nothing here is meant to be used as is. Write your own rules in `AGENTS.md`, and
 | `--adapters claude,cursor,copilot,opencode` | Adds a pointer file for each tool you name |
 | `--plan-close archive` or `status-in-place` | Moves finished plans to an archive, or marks them where they are |
 | `--mode sidecar` | Keeps everything out of `git status`, for shared repositories |
+| `--dry-run` | Shows every text that would be written or changed, and writes nothing |
 | `--update` | Brings new versions of the block, the skills and the templates. Anything you edited is kept and listed as a conflict |
+
+Your agents follow this text with your permissions, so read it before each update:
+
+```bash
+git pull
+python3 scripts/adopt.py /path/to/your-project --update --dry-run   # read the changes
+python3 scripts/adopt.py /path/to/your-project --update
+```
+
+Your projects never change by themselves: each one keeps its own copy, and `.harness-managed.json` records the last commit that wrote something in it. New skills also arrive when you run the script without `--update`.
 
 To take the new version of something you edited, delete it and run the script again: the marked block, the skill, or the whole `.agents/templates/` folder, which is treated as one piece. For the same reason, a skill you delete comes back the next time you run it.
 
@@ -81,6 +92,10 @@ python3 scripts/check-harness.py /path/to/your-project   # skills, line endings,
 python3 scripts/check-roadmap.py path/to/ROADMAP.md      # roadmap format only
 python3 -m unittest discover -s tests                    # this repository's own tests
 ```
+
+## Contributing
+
+Issues and pull requests are welcome. The maintainer reviews and applies accepted changes, so your pull request may appear as closed instead of merged. To report a security problem, use *Security → Report a vulnerability* instead of a public issue.
 
 ## Credits
 
