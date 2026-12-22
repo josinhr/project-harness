@@ -1,0 +1,24 @@
+{
+  "$schema": "https://skills.sh/schemas/skills.sh.schema.json",
+  "notGrouped": "bottom",
+  "groupings": [
+    {
+      "title": "RPI",
+      "description": "Research-Plan-Implement-Verify skills with contracts first, vertical slices, and deterministic verification.",
+      "skills": [
+        "rpi-plan",
+        "rpi-implement",
+        "rpi-verify"
+      ]
+    },
+    {
+      "title": "Harness",
+      "description": "Skills for turning soft conventions into deterministic checks, two-axis code review, and lightweight docs.",
+      "skills": [
+        "deterministify",
+        "code-review",
+        "project-doc"
+      ]
+    }
+  ]
+}
