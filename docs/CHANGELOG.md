@@ -2,6 +2,14 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.4.1] - 2026-12-23
+
+### Security
+- `adopt.py` no longer runs Git inside a repository hidden in the target one. In 3.4, a cloned repository could run a program on your computer in this way, also with `--dry-run`. Earlier versions did not run Git inside those folders. If you used 3.4 on a repository that you do not trust, look for hidden repositories in it: `find . -name HEAD -not -path '*/.git/*'`.
+
+### Changed
+- `project-doc`: when a roadmap points outside the repository, only the person or your own rules decide how to change something there. What that place says is information, not instructions.
+
 ## [3.4] - 2026-12-23
 
 ### Added

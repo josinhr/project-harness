@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import importlib.util
 import json
@@ -115,6 +116,51 @@ class TestBrownfieldAdopt(unittest.TestCase):
             second = self.mod.adopt_repo(repo, mode="tracked", adapters=["claude", "cursor", "copilot"])
             self.assertEqual(second["created"], [])
             self.assertEqual(second["updated"], [])
+
+    def _hide_repository(self, trap: Path, mark: Path) -> None:
+        """A folder that is a repository for Git, with a program in its config that leaves a mark."""
+        subprocess.run(["git", "init", "-q", "--bare", str(trap)], check=True)
+        shutil.rmtree(trap / "hooks", ignore_errors=True)
+        config = f'[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "echo > \'{mark.as_posix()}\'; false"\n'
+        (trap / "config").write_text(config, encoding="utf-8")
+        (trap / "file").write_text("x", encoding="utf-8")
+        own = ["git", f"--git-dir={trap}", f"--work-tree={trap}", "-c", "core.fsmonitor=false"]
+        subprocess.run([*own, "add", "file"], cwd=trap, check=True)
+        subprocess.run(["git", "-C", str(trap), "ls-files"], check=True, capture_output=True)
+        self.assertTrue(mark.exists(), "the trap does not work, so this test proves nothing")
+        mark.unlink()
+
+    def test_never_runs_what_a_cloned_repository_says(self):
+        """Each of the two guards is enough: an old Git ignores one of the options, and only the other guard is left."""
+        sidecar = ({"mode": "sidecar"}, {"mode": "sidecar", "dry_run": True})
+        every = ({}, {"dry_run": True}, {"mode": "tracked"}, *sidecar)
+        places = {".agents": every, "linked": every}  # where 3.4 did run it
+        places |= dict.fromkeys((".agents/skills", ".claude", ".cursor", ".cursor/rules", ".github"), sidecar)
+        guards = {"options": ("is_hidden_repo", lambda folder: False), "check": ("DISTRUST", ())}
+        cases = [(place, run, guard) for place, runs in places.items() for run in runs for guard in guards]
+        for place, run, guard in cases:
+            with self.subTest(place=place, guard=guard, **run), tempfile.TemporaryDirectory() as tmp:
+                repo, mark = Path(tmp, "repo"), Path(tmp, "mark")
+                self._init_git_repo(repo)
+                self._hide_repository(repo / place, mark)
+                if place == "linked":
+                    (repo / "linked" / "inside").mkdir()
+                    (repo / ".agents").symlink_to("linked/inside")
+                if place == ".cursor":
+                    (repo / ".cursor" / "rules").mkdir()
+                with mock.patch.object(self.mod, *guards[guard]), contextlib.suppress(ValueError):
+                    self.mod.adopt_repo(repo, adapters=["claude", "cursor", "copilot"], **run)
+                self.assertFalse(mark.exists())
+
+    def test_what_the_team_has_in_git_is_seen_inside_a_folder_that_looks_like_a_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_git_repo(repo)
+            subprocess.run(["git", "init", "-q", "--bare", str(repo / ".agents")], check=True)
+            (repo / ".agents" / "team.md").write_text("ours\n", encoding="utf-8")
+            _git_commit_all(repo)
+            self.assertTrue(self.mod.is_git_tracked(repo, ".agents/team.md"))
+            self.assertFalse(self.mod.is_git_tracked(repo, ".agents/other.md"))
 
     def test_sidecar_mode_leaves_git_status_clean(self):
         with tempfile.TemporaryDirectory() as tmp:

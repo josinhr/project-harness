@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-HARNESS_VERSION = "3.4"
+HARNESS_VERSION = "3.4.1"
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_SRC = HARNESS_ROOT / ".agents" / "skills"
 TEMPLATES_SRC = HARNESS_ROOT / "templates"
@@ -183,12 +183,28 @@ def set_policy(block: str, plan_close: str) -> str:
 # --- Git -------------------------------------------------------------------
 
 
+# For Git before 2.38, which does not know the first option, is_hidden_repo() does the same.
+DISTRUST = ("-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false")
+
+
+def is_hidden_repo(folder: Path) -> bool:
+    """A cloned folder can be a repository for Git without having .git, and its config can name a program to run."""
+    for place in (folder.resolve(), *folder.resolve().parents):
+        if (place / ".git").exists():
+            return False
+        if os.path.lexists(place / "HEAD"):
+            return True
+    return False
+
+
 def git(repo: Path, *args: str) -> str | None:
-    """Output of a git command, or None if it fails or git is not installed."""
+    """Output of a git command, or None if it fails, git is not installed or the repository is not to be trusted."""
+    if is_hidden_repo(repo):
+        return None
     env = {name: value for name, value in os.environ.items() if name not in GIT_CALLER}
     env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "1"  # .agents may be on another disk
     try:
-        res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False, env=env)
+        res = subprocess.run(["git", *DISTRUST, "-C", str(repo), *args], capture_output=True, check=False, env=env)
     except OSError:
         return None
     return res.stdout.decode("utf-8", "surrogateescape").strip() if res.returncode == 0 else None
@@ -203,8 +219,8 @@ def is_git_tracked(repo: Path, rel: str) -> bool:
     """Also in a repository inside this one, or with another name because part of the path is a link."""
     path = repo / rel
     names = {path.parent.resolve() / path.name, path.resolve()}
-    folders = {name: name.parent if name.parent.is_dir() else repo for name in names}
-    return any(git(f, "ls-files", "--error-unmatch", "--", str(n)) is not None for n, f in folders.items())
+    places = {(folder, name) for name in names for folder in (name.parent, repo) if folder.is_dir()}
+    return any(git(folder, "ls-files", "--error-unmatch", "--", str(name)) is not None for folder, name in places)
 
 
 def check_hideable(repo: Path, paths: list[str]) -> None:
