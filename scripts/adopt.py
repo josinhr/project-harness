@@ -14,17 +14,22 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import unicodedata
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
-HARNESS_VERSION = "3.3"
+HARNESS_VERSION = "3.4"
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_SRC = HARNESS_ROOT / ".agents" / "skills"
 TEMPLATES_SRC = HARNESS_ROOT / "templates"
@@ -32,6 +37,7 @@ SKILLS_REL = ".agents/skills"
 TEMPLATES_REL = ".agents/templates"
 PLANS_REL = ".agents/plans"
 MANIFEST_REL = ".agents/.harness-managed.json"
+STAGING_REL = ".agents/.harness-tmp"
 CLAUDE_SKILLS_REL = ".claude/skills"
 ADAPTERS = ("claude", "cursor", "copilot", "opencode")
 MODES = ("tracked", "sidecar")
@@ -44,6 +50,9 @@ CACHE_PARTS = {"__pycache__", ".pytest_cache", ".DS_Store"}
 CACHE_SUFFIXES = {".pyc", ".pyo"}
 BLANK_CHARS = set("\u115f\u1160\u2800\u3164\uffa0")  # Python calls them printable, but nothing is drawn
 KEPT = "edited locally or not installed by this script; kept"
+IN_GIT = "in Git, so sidecar mode does not change it"
+# Git sets most of these for its hooks and aliases. They would make it look in another folder, or not find the repository.
+GIT_CALLER = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_CEILING_DIRECTORIES"}
 
 
 # --- Text and hashes -------------------------------------------------------
@@ -54,11 +63,6 @@ def read_text(path: Path) -> str:
     return path.read_bytes().decode("utf-8")
 
 
-def write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(text.encode("utf-8"))
-
-
 def to_lf(text: str) -> str:
     return text.replace("\r\n", "\n")
 
@@ -67,24 +71,39 @@ def hash_text(text: str) -> str:
     return hashlib.sha256(to_lf(text).encode("utf-8")).hexdigest()
 
 
+def walk(directory: Path) -> list[Path]:
+    """Everything in a folder. Unlike rglob, it fails if it cannot read something, instead of leaving it out."""
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    found = (Path(folder) / name for folder, *names in os.walk(directory, onerror=fail) for name in names[0] + names[1])
+    return sorted(found, key=lambda p: p.relative_to(directory).as_posix())
+
+
 def hash_directory(directory: Path) -> str:
     digest = hashlib.sha256()
-    for path in sorted(directory.rglob("*"), key=lambda p: p.relative_to(directory).as_posix()):
+    for path in walk(directory):
         rel = path.relative_to(directory)
-        if path.is_symlink():
+        kind = path.lstat().st_mode
+        if stat.S_ISLNK(kind):
             digest.update(f"{rel.as_posix()} -> {path.readlink()}".encode("utf-8", "surrogateescape") + b"\x00")
             continue
-        if not path.is_file() or CACHE_PARTS & set(rel.parts) or path.suffix in CACHE_SUFFIXES:
+        if stat.S_ISDIR(kind) or CACHE_PARTS & set(rel.parts) or path.suffix in CACHE_SUFFIXES:
             continue
         digest.update(rel.as_posix().encode("utf-8") + b"\x00")
         # Git may check files out with CRLF on Windows: that is not an edit.
-        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\x00")
+        content = path.read_bytes().replace(b"\r\n", b"\n") if stat.S_ISREG(kind) else b"not a file"
+        digest.update(content + b"\x00")
     return digest.hexdigest()
 
 
-def copy_directory(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*CACHE_PARTS, "*.pyc", "*.pyo"))
+def hash_installed(directory: Path) -> str:
+    """Never the hash of an unedited copy if there is something that cannot be read."""
+    try:
+        return hash_directory(directory)
+    except OSError:
+        return "unreadable"
 
 
 def visible(line: str) -> str:
@@ -96,12 +115,15 @@ def visible(line: str) -> str:
     return "".join(c if drawn(c) else c.encode("unicode_escape", "backslashreplace").decode("ascii") for c in line)
 
 
-def file_diff(rel: str, before: bytes | None, after: bytes | None) -> str:
+def file_diff(rel: str, before: bytes | None, after: bytes | None, mode: str = "") -> str:
     """What changes in a file (None: it does not exist). Never empty when something changes."""
     old, new = ((data or b"").replace(b"\r\n", b"\n") for data in (before, after))
-    if old == new and (before is None) == (after is None):
+    same_text = old == new and (before is None) == (after is None)
+    if same_text and not mode:
         return ""
-    title = f"--- now/{visible(rel)}\n+++ new/{visible(rel)}"
+    title = f"--- now/{visible(rel)}\n+++ new/{visible(rel)}" + (f"\n{mode}" if mode else "")
+    if same_text:
+        return title
     try:
         # Only "\n" separates lines here; other separators are shown as escapes.
         lines = [text.decode("utf-8").split("\n") if text else [] for text in (old, new)]
@@ -111,17 +133,28 @@ def file_diff(rel: str, before: bytes | None, after: bytes | None) -> str:
     return "\n".join([title, *(body or ["(empty file)"])])
 
 
+def mode_diff(before: Path | None, after: Path | None) -> str:
+    """Whether a file gains or loses the permission to run, in the words of Git."""
+    old, new = ((0o100755 if p.stat().st_mode & 0o111 else 0o100644) if p else None for p in (before, after))
+    if old is None:
+        return f"new file mode {new:o}" if new == 0o100755 else ""
+    return f"old mode {old:o}\nnew mode {new:o}" if new and new != old else ""
+
+
 def directory_diff(rel: str, before: Path, after: Path) -> list[str]:
-    def files(directory: Path) -> dict[str, bytes]:
+    def files(directory: Path) -> dict[str, Path]:
         found = ((p.relative_to(directory), p) for p in directory.rglob("*") if p.is_file())
         return {
-            name.as_posix(): p.read_bytes()
+            name.as_posix(): p
             for name, p in found
             if not CACHE_PARTS & set(name.parts) and name.suffix not in CACHE_SUFFIXES
         }
 
     old, new = files(before) if before.is_dir() else {}, files(after)
-    diffs = (file_diff(f"{rel}/{name}", old.get(name), new.get(name)) for name in sorted(old.keys() | new.keys()))
+    diffs = []
+    for name in sorted(old.keys() | new.keys()):
+        pair = old.get(name), new.get(name)
+        diffs.append(file_diff(f"{rel}/{name}", *(p and p.read_bytes() for p in pair), mode_diff(*pair)))
     return [d for d in diffs if d]
 
 
@@ -152,8 +185,10 @@ def set_policy(block: str, plan_close: str) -> str:
 
 def git(repo: Path, *args: str) -> str | None:
     """Output of a git command, or None if it fails or git is not installed."""
+    env = {name: value for name, value in os.environ.items() if name not in GIT_CALLER}
+    env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "1"  # .agents may be on another disk
     try:
-        res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+        res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False, env=env)
     except OSError:
         return None
     return res.stdout.decode("utf-8", "surrogateescape").strip() if res.returncode == 0 else None
@@ -165,7 +200,31 @@ def is_git_root(repo: Path) -> bool:
 
 
 def is_git_tracked(repo: Path, rel: str) -> bool:
-    return git(repo, "ls-files", "--error-unmatch", "--", rel) is not None
+    """Also in a repository inside this one, or with another name because part of the path is a link."""
+    path = repo / rel
+    names = {path.parent.resolve() / path.name, path.resolve()}
+    folders = {name: name.parent if name.parent.is_dir() else repo for name in names}
+    return any(git(f, "ls-files", "--error-unmatch", "--", str(n)) is not None for n, f in folders.items())
+
+
+def check_hideable(repo: Path, paths: list[str]) -> None:
+    """Git shows what is written in another repository, and behind a link unless something already ignores it."""
+    root = repo.resolve()
+    parents = {rel: [p.as_posix() for p in Path(rel).parents if p != Path(".")] for rel in paths}
+
+    def is_entry(folder: str) -> bool:
+        """A link or a submodule is one entry in Git, even if it is not on disk."""
+        entries = (git(repo, "ls-files", "--stage", "--", folder) or "").splitlines()
+        return any(line.endswith(f"\t{folder}") for line in entries)
+
+    entries = {folder for folder in set().union(*parents.values()) if is_entry(folder)}
+    for rel in paths:
+        real = (repo / rel).resolve()
+        other = any((p / ".git").exists() for p in real.parents if p != root and p.is_relative_to(root))
+        direct = real == root / rel and not entries & set(parents[rel])
+        ignored = direct or git(repo, "check-ignore", "--", str(real)) is not None
+        if other or not ignored:
+            raise ValueError(f"{rel} is behind a link or in another repository, so sidecar mode cannot hide it")
 
 
 def source_commit() -> str | None:
@@ -189,8 +248,14 @@ def add_git_excludes(repo: Path, entries: list[str], dry_run: bool) -> list[str]
     if added and not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         sep = b"" if not current or current.endswith(b"\n") else b"\n"
-        path.write_bytes(current + sep + "".join(f"{e}\n" for e in added).encode("utf-8"))
+        with path.open("ab") as file:  # only add: a cut must not lose the lines of other tools
+            file.write(sep + "".join(f"{e}\n" for e in added).encode("utf-8"))
     return added
+
+
+def is_sidecar_hidden(repo: Path) -> bool:
+    """Sidecar mode hides its manifest before writing anything, so this line tells the mode of a run that was cut."""
+    return is_git_root(repo) and not add_git_excludes(repo, [f"/{MANIFEST_REL}"], True)
 
 
 # --- Checks before writing -------------------------------------------------
@@ -215,12 +280,129 @@ def check_paths(repo: Path, adapters: list[str]) -> None:
     parents = [".claude"]
     parents += [".cursor", ".cursor/rules"] if "cursor" in adapters else []
     parents += [".github"] if "copilot" in adapters else []
-    for rel in (*folders, *parents, MANIFEST_REL, "AGENTS.md", "AGENTS.local.md"):
+    for rel in (*folders, *parents, MANIFEST_REL, STAGING_REL, "AGENTS.md", "AGENTS.local.md"):
         path = repo / rel
         if not path.resolve().is_relative_to(repo.resolve()):
             raise ValueError(f"{rel} points outside the repository")
         if rel in folders and path.exists() and not path.is_dir():
             raise ValueError(f"{rel} exists and is not a directory")
+    staging = repo / STAGING_REL
+    strange = staging.is_symlink() or (staging.exists() and not {p.name for p in staging.iterdir()} <= {"new", "old"})
+    if strange or is_git_tracked(repo, STAGING_REL):
+        raise ValueError(f"{STAGING_REL} was not created by this script. Move it before running this again")
+
+
+# --- Writing ---------------------------------------------------------------
+
+
+@contextmanager
+def only_run(repo: Path) -> Iterator[None]:
+    """Two runs at once would mix their files. The system frees the lock even if the program is killed."""
+    busy = ValueError(f"Another run is working in {repo}. Wait until it ends")
+    if os.name == "nt":
+        import msvcrt
+
+        name = hashlib.sha256(str(repo).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        with open(Path(tempfile.gettempdir()) / f"project-harness-{name}.lock", "ab") as file:
+            file.seek(0)
+            try:
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise busy from None
+            try:
+                yield
+            finally:
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    folder = os.open(repo, os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(folder)
+        raise busy from None
+    except OSError:
+        pass  # some network disks have no locks
+    try:
+        yield
+    finally:
+        os.close(folder)
+
+
+def clear_staging(repo: Path) -> None:
+    staging = repo / STAGING_REL
+    if staging.is_dir():
+        with suppress(OSError):
+            make_writable(staging)
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def make_writable(path: Path) -> None:
+    """Folders copied from a read-only harness could not be moved, updated or deleted."""
+    for item in (path, *path.rglob("*")):
+        mode = stat.S_IMODE(item.lstat().st_mode)
+        wanted = mode | (0o700 if item.is_dir() else 0o200)
+        if not item.is_symlink() and mode != wanted:
+            item.chmod(wanted)
+
+
+def is_only_ours(repo: Path, dst: Path) -> bool:
+    """A new file would lose the other names (hard links), the owner or the group of the one it replaces."""
+    ours, now = (repo / STAGING_REL).stat(), dst.stat()
+    return now.st_nlink == 1 and (now.st_uid, now.st_gid) == (ours.st_uid, ours.st_gid)
+
+
+def put(repo: Path, dst: Path, fill: Callable[[Path], object]) -> None:
+    """Prepare a file or a folder apart and then move it, so that a cut never leaves half of it in place."""
+    new, old = (repo / STAGING_REL / name for name in ("new", "old"))
+    clear_staging(repo)
+    new.parent.mkdir(parents=True)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_dir():
+            make_writable(dst)
+        if not dst.is_file() or is_only_ours(repo, dst):
+            fill(new)
+            try:
+                if dst.is_dir():
+                    dst.rename(old)
+                new.replace(dst)
+                return
+            except OSError as exc:
+                if old.exists():
+                    old.rename(dst)
+                if exc.errno not in (errno.EXDEV, errno.EBUSY):  # another disk, or something mounted there
+                    raise
+        if dst.is_dir():
+            shutil.rmtree(dst)
+        fill(dst)
+    finally:
+        clear_staging(repo)
+
+
+def put_text(repo: Path, rel: str, text: str) -> None:
+    dst = (repo / rel).resolve()  # a link inside the repository stays a link
+
+    def fill(path: Path) -> None:
+        with path.open("wb") as file:
+            file.write(text.encode("utf-8"))
+            file.flush()
+            os.fsync(file.fileno())
+        if path != dst and dst.exists():
+            shutil.copystat(dst, path)  # permissions, but not the date
+            os.utime(path)
+
+    put(repo, dst, fill)
+
+
+def put_directory(repo: Path, rel: str, src: Path) -> None:
+    def fill(path: Path) -> None:
+        shutil.copytree(src, path, ignore=shutil.ignore_patterns(*CACHE_PARTS, "*.pyc", "*.pyo"))
+        make_writable(path)
+
+    put(repo, repo / rel, fill)
 
 
 # --- Installation ----------------------------------------------------------
@@ -246,7 +428,7 @@ def adapter_content(adapter: str, using_local_agents: bool, sidecar: bool = Fals
     raise ValueError(f"Unknown adapter: {adapter!r} (choose from {', '.join(ADAPTERS)})")
 
 
-def link_claude_skills(repo: Path, dry_run: bool) -> tuple[str, str]:
+def link_claude_skills(repo: Path, dry_run: bool, sidecar: bool = False) -> tuple[str, str]:
     """Link .claude/skills -> ../.agents/skills, where Claude Code looks for project skills."""
     link = repo / CLAUDE_SKILLS_REL
     target = Path("..") / ".agents" / "skills"
@@ -254,13 +436,29 @@ def link_claude_skills(repo: Path, dry_run: bool) -> tuple[str, str]:
         return "skipped", f"{CLAUDE_SKILLS_REL} (already linked)"
     if link.is_symlink() or link.exists():
         return "skipped", f"{CLAUDE_SKILLS_REL} (already exists; kept. Claude Code only sees the skills in it)"
-    if not dry_run:
+    if sidecar and is_git_tracked(repo, CLAUDE_SKILLS_REL):
+        return "conflicts", f"{CLAUDE_SKILLS_REL} ({IN_GIT})"
+    if sidecar:
         try:
+            check_hideable(repo, [CLAUDE_SKILLS_REL])
+        except ValueError as exc:
+            return "skipped", str(exc)
+    if not dry_run:
+        test = repo / STAGING_REL / "new"
+        try:
+            test.parent.mkdir(parents=True)
+            test.symlink_to(target, target_is_directory=True)
             link.parent.mkdir(parents=True, exist_ok=True)
+            if not os.access(link.parent, os.W_OK):
+                raise PermissionError(errno.EACCES, "Permission denied")
+            if sidecar:  # not before: if there is no link, whatever is created there later belongs to someone else
+                add_git_excludes(repo, [f"/{CLAUDE_SKILLS_REL}"], False)
             link.symlink_to(target, target_is_directory=True)
         except OSError as exc:
             # For example, Windows without Developer Mode.
             return "skipped", f"{CLAUDE_SKILLS_REL} (cannot create the link: {exc.strerror})"
+        finally:
+            clear_staging(repo)
     return "created", CLAUDE_SKILLS_REL
 
 
@@ -272,9 +470,18 @@ def adopt_repo(
     update: bool = False,
     plan_close: str | None = None,
 ) -> dict[str, list[str]]:
-    # Everything that can be checked is checked here, before writing.
     if not target_repo.is_dir():
         raise FileNotFoundError(f"Directory not found: {target_repo}")
+    if dry_run:
+        return _adopt(target_repo, mode, adapters, True, update, plan_close)
+    with only_run(target_repo):
+        return _adopt(target_repo, mode, adapters, False, update, plan_close)
+
+
+def _adopt(
+    target_repo: Path, mode: str | None, adapters: list[str] | None, dry_run: bool, update: bool, plan_close: str | None
+) -> dict[str, list[str]]:
+    # Everything that can be checked is checked here, before writing.
     for adapter in adapters or []:
         adapter_content(adapter, False)
     if mode not in (None, *MODES):
@@ -294,18 +501,25 @@ def adopt_repo(
         # Installed by a version that did not record the mode.
         ignored = git(target_repo, "check-ignore", "--", MANIFEST_REL) is not None
         old_mode = "sidecar" if ignored else "tracked"
-    mode = mode or old_mode or "tracked"
+    hidden = not old_mode and is_sidecar_hidden(target_repo)
+    if hidden and mode == "tracked":
+        raise ValueError(f"{exclude_file(target_repo)} hides the harness. Delete its lines there before using tracked mode")
+    mode = mode or old_mode or ("sidecar" if hidden else "tracked")
     if old_mode and mode != old_mode:
         raise ValueError(f"Already installed in {old_mode} mode. Uninstall it before changing the mode.")
     if mode == "sidecar" and not is_git_root(target_repo):
         raise ValueError("Sidecar mode needs the root folder of a Git repository")
+    if mode == "sidecar" and is_git_tracked(target_repo, MANIFEST_REL):
+        raise ValueError(f"{MANIFEST_REL} is in Git, so sidecar mode cannot use it")
 
     if not dry_run:
         # Rehearse without writing: it finds unreadable files and wrong paths, and it tells
         # which paths to hide. Hiding them first means that a failure never leaves them visible.
-        plan = adopt_repo(target_repo, mode, adapters, True, update, plan_close)
+        plan = _adopt(target_repo, mode, adapters, True, update, plan_close)
         if mode == "sidecar":
-            add_git_excludes(target_repo, plan["excluded"], False)
+            # link_claude_skills hides its own link.
+            add_git_excludes(target_repo, [e for e in plan["excluded"] if e != f"/{CLAUDE_SKILLS_REL}"], False)
+        clear_staging(target_repo)  # left by a run that was cut
 
     actions: dict[str, list[str]] = {
         "created": [],
@@ -318,16 +532,19 @@ def adopt_repo(
     created_paths: list[str] = []
     block = build_agents_block(plan_close or "archive")
 
+    def in_git(rel: str) -> bool:
+        return mode == "sidecar" and is_git_tracked(target_repo, rel)
+
     # 1. Rules: AGENTS.md, or AGENTS.local.md in sidecar mode when the repo has its own AGENTS.md
     agents = target_repo / "AGENTS.md"
-    using_local_agents = (
-        mode == "sidecar"
-        and agents.is_file()
-        and (MARKER_START not in read_text(agents) or is_git_tracked(target_repo, "AGENTS.md"))
+    using_local_agents = mode == "sidecar" and (
+        agents.is_symlink()
+        or in_git("AGENTS.md")
+        or (agents.is_file() and MARKER_START not in read_text(agents))
     )
     rules_rel = "AGENTS.local.md" if using_local_agents else "AGENTS.md"
     rules = target_repo / rules_rel
-    if mode == "sidecar" and is_git_tracked(target_repo, rules_rel):
+    if in_git(rules_rel):
         raise ValueError(f"{rules_rel} is in Git, so sidecar mode cannot use it")
     block_sha = old.get("block_sha256")
 
@@ -339,7 +556,7 @@ def adopt_repo(
             text = BLOCK_RE.sub(lambda _: block, source, count=1)
         actions["diff"].append(file_diff(rules_rel, None, text.encode("utf-8")))
         if not dry_run:
-            write_text(rules, text)
+            put_text(target_repo, rules_rel, text)
         actions["created"].append(rules_rel)
         created_paths.append(rules_rel)
         block_sha = hash_block(block)
@@ -377,9 +594,11 @@ def adopt_repo(
             elif new_block == current:
                 actions["skipped"].append(f"{rules_rel} (block already present)")
         if new_content != content:
+            if not os.access(rules, os.W_OK):
+                raise PermissionError(errno.EACCES, "Read-only file", rules_rel)
             actions["diff"].append(file_diff(rules_rel, content.encode("utf-8"), new_content.encode("utf-8")))
             if not dry_run:
-                write_text(rules, new_content)
+                put_text(target_repo, rules_rel, new_content)
 
     # 2. Skills and templates, recorded by SHA-256
     skills = {k: v for k, v in (old.get("skills") or {}).items()}
@@ -394,15 +613,19 @@ def adopt_repo(
         if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
             actions["skipped"].append(f"{rel} (already exists; kept)")
             continue
+        if in_git(rel):
+            missing_or_old = not dst.exists() or (update and hash_installed(dst) != src_sha)
+            actions["conflicts" if missing_or_old else "skipped"].append(f"{rel} ({IN_GIT})")
+            continue
         if not dst.exists():
             actions["diff"] += directory_diff(rel, dst, src)
             if not dry_run:
-                copy_directory(src, dst)
+                put_directory(target_repo, rel, src)
             actions["created"].append(rel)
             created_paths.append(rel + "/")
             known_sha = src_sha
         else:
-            current_sha = hash_directory(dst)
+            current_sha = hash_installed(dst)
             if current_sha == src_sha:
                 actions["skipped"].append(f"{rel} (up to date)")
                 known_sha = src_sha
@@ -411,8 +634,7 @@ def adopt_repo(
             elif current_sha == known_sha:
                 actions["diff"] += directory_diff(rel, dst, src)
                 if not dry_run:
-                    shutil.rmtree(dst)
-                    copy_directory(src, dst)
+                    put_directory(target_repo, rel, src)
                 actions["updated"].append(rel)
                 known_sha = src_sha
             else:
@@ -423,16 +645,18 @@ def adopt_repo(
             else:
                 skills[src.name] = {"sha256": known_sha}
 
-    key, item = link_claude_skills(target_repo, dry_run)
+    key, item = link_claude_skills(target_repo, dry_run, mode == "sidecar")
     actions[key].append(item)
     if key == "created":
         created_paths.append(CLAUDE_SKILLS_REL)
 
     # 3. Folder for plans
     plans = target_repo / PLANS_REL
-    if not plans.exists():
-        created_paths.append(PLANS_REL + "/")
-    if not (plans / "archive").exists():
+    if in_git(PLANS_REL):
+        actions["skipped" if plans.exists() else "conflicts"].append(f"{PLANS_REL} ({IN_GIT})")
+    elif not (plans / "archive").exists():
+        if not plans.exists():
+            created_paths.append(PLANS_REL + "/")
         if not dry_run:
             (plans / "archive").mkdir(parents=True)
         actions["created"].append(f"{PLANS_REL}/archive")
@@ -446,38 +670,45 @@ def adopt_repo(
             note = "already set" if same else f"kept. Check that it leads to {rules_rel}"
             actions["skipped"].append(f"{rel} (already exists; {note})")
             continue
+        if in_git(rel):
+            actions["conflicts"].append(f"{rel} ({IN_GIT})")
+            continue
         if dst.parent != target_repo and any(p.exists() and not p.is_dir() for p in dst.parents):
             raise ValueError(f"Cannot create {rel}: part of its path is a file")
         actions["diff"].append(file_diff(rel, None, body.encode("utf-8")))
         if not dry_run:
-            write_text(dst, body)
+            put_text(target_repo, rel, body)
         actions["created"].append(rel)
         created_paths.append(rel)
 
     # 5. Manifest. The commit is the last one that wrote something here.
+    # What a run that was cut had already written is not in the diff, but its hashes are new.
     commit = old.get("source_commit")
-    if actions["diff"] or (update and old.get("harness_version") != HARNESS_VERSION):
+    recorded = {"block_sha256": block_sha, "skills": dict(sorted(skills.items())), "templates": templates}
+    wrote = actions["diff"] or any(old.get(key) != value for key, value in recorded.items())
+    if wrote or (update and old.get("harness_version") != HARNESS_VERSION):
         commit = source_commit()
     manifest = {
         "harness_version": HARNESS_VERSION if update or not installed else old.get("harness_version"),
         **({"source_commit": commit} if commit else {}),
         "mode": mode,
-        "block_sha256": block_sha,
-        "skills": dict(sorted(skills.items())),
-        "templates": templates,
+        **recorded,
     }
     if manifest != old:
         if not dry_run:
-            write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
+            put_text(target_repo, MANIFEST_REL, json.dumps(manifest, indent=2) + "\n")
         actions["updated" if installed else "created"].append(MANIFEST_REL)
     if not installed:
         created_paths.append(MANIFEST_REL)
 
     # 6. Sidecar mode: hide the exact paths created here ("/" ties them to the root)
     if mode == "sidecar" and dry_run:
-        actions["excluded"] = add_git_excludes(target_repo, [f"/{p}" for p in created_paths], True)
+        check_hideable(target_repo, created_paths)
+        hidden = [f"/{STAGING_REL}/", *(f"/{p}" for p in created_paths)]
+        actions["excluded"] = add_git_excludes(target_repo, hidden, True)
     elif mode == "sidecar":
-        actions["excluded"] = plan["excluded"]
+        linked = CLAUDE_SKILLS_REL in created_paths
+        actions["excluded"] = [e for e in plan["excluded"] if linked or e != f"/{CLAUDE_SKILLS_REL}"]
         for path in created_paths:
             # A .gitignore with "!" rules wins over .git/info/exclude.
             if git(target_repo, "status", "--porcelain", "-uall", "--", path):

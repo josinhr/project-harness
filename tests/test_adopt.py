@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import json
 import os
@@ -32,6 +33,8 @@ def _git_commit_all(repo: Path, msg: str = "init") -> None:
             "user.name=Test",
             "-c",
             "user.email=test@example.com",
+            "-c",
+            "maintenance.auto=false",  # it works in the background and would change files while a test copies them
             "commit",
             "-q",
             "-m",
@@ -39,6 +42,46 @@ def _git_commit_all(repo: Path, msg: str = "init") -> None:
         ],
         check=True,
     )
+
+
+class Cut(BaseException):
+    """The process is killed here. Not an Exception, so that nothing can catch it and go on."""
+
+
+class Cutter:
+    """Stop the program at its n-th write, and let it write nothing else, as a power cut would."""
+
+    WRITES = {"os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink"}
+
+    def __init__(self):
+        self.active = False
+        sys.addaudithook(self._hook)
+
+    def _hook(self, event: str, args: tuple) -> None:
+        if not self.active:
+            return
+        opens = event == "open" and isinstance(args[0], (str, os.PathLike)) and str(args[0]) != os.devnull
+        if event not in self.WRITES and not (opens and set(args[1] or "") & set("wax+")):
+            return
+        self.count += 1
+        if self.count < self.stop:
+            return
+        if self.count == self.stop and opens and "w" in args[1]:
+            self.active = False
+            os.close(os.open(args[0], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644))  # opened, and nothing written yet
+            self.active = True
+        raise Cut
+
+    def run(self, stop: int, action) -> bool:
+        """True if the action was cut, False if it ended before."""
+        self.count, self.stop, self.active = 0, stop, True
+        try:
+            action()
+        except Cut:
+            return True
+        finally:
+            self.active = False
+        return False
 
 
 class TestBrownfieldAdopt(unittest.TestCase):
@@ -533,6 +576,470 @@ class TestBrownfieldAdopt(unittest.TestCase):
                 self.mod.adopt_repo(repo)
             self.assertEqual(list(repo.iterdir()), [])
             self.mod.adopt_repo(Path(tmp) / ".cursor-rules")  # without the adapter, that link is not used
+
+    def _files(self, repo: Path) -> dict:
+        found = (p for p in repo.rglob("*") if ".git" not in p.relative_to(repo).parts)
+        return {p.relative_to(repo).as_posix(): p.read_bytes() if p.is_file() else str(p.is_symlink()) for p in found}
+
+    def test_repeating_an_install_that_was_cut_completes_it(self):
+        """Cut at every write; then the same command, without --mode, ends as if nothing had happened."""
+        cutter = Cutter()
+        with tempfile.TemporaryDirectory() as tmp:
+            sources = Path(tmp) / "harness" / "skills", Path(tmp) / "harness" / "templates"
+            for folder, name in ((sources[0] / "one", "SKILL.md"), (sources[1], "PLAN.md"), (sources[1], "BUGS.md")):
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_text("first\n", encoding="utf-8")
+            base = Path(tmp) / "base"
+            self._init_git_repo(base)
+            (base / "AGENTS.md").write_text("# Team\n", encoding="utf-8")
+            _git_commit_all(base)
+            fixed = {"SKILLS_SRC": sources[0], "TEMPLATES_SRC": sources[1], "source_commit": lambda: "aaa"}
+            with mock.patch.multiple(self.mod, **fixed):
+                for mode, update in (("tracked", False), ("sidecar", False), ("tracked", True), ("sidecar", True)):
+                    start = Path(tmp) / f"{mode}-{update}"
+                    shutil.copytree(base, start, symlinks=True)
+                    options = {"adapters": ["claude"], "update": update}
+                    if update:
+                        self.mod.adopt_repo(start, mode=mode, adapters=["claude"])
+                        for path in (sources[0] / "one" / "SKILL.md", sources[1] / "BUGS.md"):
+                            path.write_text(f"{mode}\n", encoding="utf-8")
+                    complete = Path(tmp) / "complete"
+                    shutil.copytree(start, complete, symlinks=True)
+                    self.mod.adopt_repo(complete, mode=mode, **options)
+                    expected = self._files(complete)
+                    shutil.rmtree(complete)
+
+                    stop, was_cut = 0, True
+                    while was_cut:
+                        stop += 1
+                        repo = Path(tmp) / "repo"
+                        shutil.copytree(start, repo, symlinks=True)
+                        exclude = (repo / ".git" / "info" / "exclude").read_bytes()
+                        was_cut = cutter.run(stop, lambda: self.mod.adopt_repo(repo, mode=mode, **options))
+                        with self.subTest(mode=mode, update=update, stop=stop):
+                            self.assertTrue((repo / "AGENTS.md").read_text(encoding="utf-8").startswith("# Team\n"))
+                            self.assertTrue((repo / ".git" / "info" / "exclude").read_bytes().startswith(exclude))
+                            if mode == "sidecar":
+                                self.assertEqual(self._status(repo), "")
+                            if self._files(repo) != self._files(start) or not was_cut:
+                                res = self.mod.adopt_repo(repo, **options)
+                                self.assertEqual(res["conflicts"], [])
+                                self.assertEqual(self._files(repo), expected)
+                                self.assertEqual(self._status(repo) == "", mode == "sidecar")
+                        shutil.rmtree(repo)
+                    self.assertGreater(stop, 10)
+
+    def test_writing_keeps_links_and_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            rules = repo / "docs" / "rules.md"
+            rules.parent.mkdir()
+            rules.write_text("# Mine\n", encoding="utf-8")
+            rules.chmod(0o600)
+            try:
+                (repo / "AGENTS.md").symlink_to(Path("docs") / "rules.md")
+            except OSError:
+                self.skipTest("symlinks not available")
+            before = rules.stat().st_mode
+            self.mod.adopt_repo(repo)
+            self.assertTrue((repo / "AGENTS.md").is_symlink())
+            self.assertIn(self.mod.MARKER_START, rules.read_text(encoding="utf-8"))
+            self.assertEqual(rules.stat().st_mode, before)
+            self.assertFalse((repo / self.mod.STAGING_REL).exists())
+
+    def test_a_read_only_file_is_not_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "AGENTS.md").write_text("# Mine\n", encoding="utf-8")
+            (repo / "AGENTS.md").chmod(0o444)
+            if os.access(repo / "AGENTS.md", os.W_OK):
+                self.skipTest("this user can write to read-only files")
+            for dry_run in (True, False):
+                with self.assertRaises(PermissionError):
+                    self.mod.adopt_repo(repo, dry_run=dry_run)
+            self.assertEqual([p.name for p in repo.iterdir()], ["AGENTS.md"])
+            self.assertEqual((repo / "AGENTS.md").read_text(encoding="utf-8"), "# Mine\n")
+
+    def test_sidecar_never_updates_what_the_team_has_in_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, skills = Path(tmp) / "repo", Path(tmp) / "harness" / "skills"
+            for name in ("one", "two"):
+                (skills / name).mkdir(parents=True)
+                (skills / name / "SKILL.md").write_text("first\n", encoding="utf-8")
+            self._init_git_repo(repo)
+            shutil.copytree(skills / "one", repo / ".agents" / "skills" / "one")
+            _git_commit_all(repo)
+            with mock.patch.object(self.mod, "SKILLS_SRC", skills):
+                self.mod.adopt_repo(repo, mode="sidecar")
+                for name in ("one", "two"):
+                    (skills / name / "SKILL.md").write_text("second\n", encoding="utf-8")
+                shown = self.mod.adopt_repo(repo, update=True, dry_run=True)
+                res = self.mod.adopt_repo(repo, update=True)
+            for actions in (shown, res):
+                self.assertTrue(any(i.startswith(".agents/skills/one (in Git") for i in actions["conflicts"]))
+                self.assertIn(".agents/skills/two", actions["updated"])
+            self.assertEqual(self._status(repo), "")
+            self.assertEqual((repo / ".agents/skills/two/SKILL.md").read_text(encoding="utf-8"), "second\n")
+
+    def test_sidecar_does_not_hide_a_link_that_it_could_not_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_git_repo(repo)
+            with mock.patch.object(Path, "symlink_to", side_effect=OSError(1, "not allowed")):
+                res = self.mod.adopt_repo(repo, mode="sidecar")
+            self.assertTrue(any("cannot create the link" in item for item in res["skipped"]))
+            self.assertNotIn("/.claude/skills", res["excluded"])
+            (repo / ".claude").mkdir(exist_ok=True)
+            (repo / ".claude").chmod(0o555)
+            if not os.access(repo / ".claude", os.W_OK):
+                self.assertNotIn("/.claude/skills", self.mod.adopt_repo(repo)["excluded"])
+            (repo / ".claude").chmod(0o755)
+            own = repo / ".claude" / "skills" / "mine" / "SKILL.md"
+            own.parent.mkdir(parents=True)
+            own.write_text("mine\n", encoding="utf-8")
+            self.assertEqual(self._status(repo), "?? .claude/skills/mine/SKILL.md")
+
+    @unittest.skipIf(os.name == "nt", "Windows has no permission to run files")
+    def test_the_preview_shows_permission_to_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, skills = Path(tmp) / "repo", Path(tmp) / "harness" / "skills"
+            repo.mkdir()
+            (skills / "one").mkdir(parents=True)
+            for name in ("SKILL.md", "run.sh", "stop.sh"):
+                (skills / "one" / name).write_text("first\n", encoding="utf-8")
+            (skills / "one" / "stop.sh").chmod(0o755)
+            with mock.patch.object(self.mod, "SKILLS_SRC", skills):
+                shown = "\n".join(self.mod.adopt_repo(repo, dry_run=True)["diff"])
+                self.assertIn("+++ new/.agents/skills/one/stop.sh\nnew file mode 100755\n", shown)
+                self.assertEqual(shown.count("new file mode"), 1)
+                self.mod.adopt_repo(repo)
+                (skills / "one" / "SKILL.md").write_text("second\n", encoding="utf-8")
+                (skills / "one" / "run.sh").chmod(0o755)
+                shown = "\n".join(self.mod.adopt_repo(repo, update=True, dry_run=True)["diff"])
+            self.assertIn("+++ new/.agents/skills/one/run.sh\nold mode 100644\nnew mode 100755", shown)
+            self.assertNotIn("(empty file)", shown)
+            self.assertNotIn("stop.sh", shown)
+
+    def _team_repo(self, repo: Path, files: dict[str, str], links: dict[str, str] | None = None) -> None:
+        """A repository with these files and links in Git."""
+        repo.mkdir(parents=True)
+        self._init_git_repo(repo)
+        for rel, text in files.items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding="utf-8")
+        for rel, target in (links or {}).items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            try:
+                (repo / rel).symlink_to(target)
+            except OSError:
+                self.skipTest("symlinks not available")
+        _git_commit_all(repo)
+
+    def test_sidecar_refuses_links_and_submodules_that_git_would_show(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            linked = Path(tmp) / "linked"
+            self._team_repo(linked, {".claude/skills/mine/SKILL.md": "mine\n"}, {".agents/skills": "../.claude/skills"})
+            folder = Path(tmp) / "folder"
+            self._team_repo(folder, {"config/github/a.md": "a\n"}, {".github": "config/github"})
+            module = Path(tmp) / "module"
+            self._team_repo(module, {"mine/SKILL.md": "mine\n"})
+            parent = Path(tmp) / "parent"
+            self._team_repo(parent, {"a.txt": "a\n"})
+            add = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(module), ".agents/skills"]
+            subprocess.run(["git", "-C", str(parent), *add], check=True, capture_output=True)
+            _git_commit_all(parent)
+            empty = Path(tmp) / "empty"
+            subprocess.run(["git", "clone", "-q", str(parent), str(empty)], check=True)  # the submodule is not downloaded
+            nested = Path(tmp) / "nested"
+            self._team_repo(nested, {"a.txt": "a\n"})
+            (nested / ".git" / "info" / "exclude").write_text("/.agents/\n", encoding="utf-8")
+            self._team_repo(nested / ".agents", {"b.txt": "b\n"})
+            sparse = Path(tmp) / "sparse"  # the link is in Git, but not on disk
+            self._team_repo(sparse, {".claude/skills/mine/SKILL.md": "mine\n", "src/a.txt": "a\n"}, {".agents/skills": "../.claude/skills"})
+            subprocess.run(["git", "-C", str(sparse), "sparse-checkout", "set", "--no-cone", "/src/"], check=True, capture_output=True)
+            own = Path(tmp) / "own"  # a link of the user, that Git does not have
+            self._team_repo(own, {"config/github/a.md": "a\n"})
+            (own / ".git" / "info" / "exclude").write_text("/.github\n", encoding="utf-8")
+            (own / ".github").symlink_to(Path("config") / "github")
+            for repo in (linked, folder, parent, empty, nested, sparse, own):
+                with self.subTest(repo=repo.name):
+                    exclude = (repo / ".git" / "info" / "exclude").read_bytes()
+                    for dry_run in (True, False):
+                        with self.assertRaises(ValueError):
+                            self.mod.adopt_repo(repo, mode="sidecar", adapters=["copilot"], dry_run=dry_run)
+                    self.assertEqual(self._status(repo), "")
+                    self.assertEqual((repo / ".git" / "info" / "exclude").read_bytes(), exclude)
+
+    def test_sidecar_accepts_links_when_git_shows_nothing(self):
+        cases = {
+            "the skills are already there": ({}, {".claude": ".agents"}),
+            "nothing is written behind it": ({"shared/PLAN.md": "team\n"}, {".agents/templates": "../shared"}),
+            "it leads to an ignored folder": ({".gitignore": ".claude/\n"}, {".agents/skills": "../.claude/skills"}),
+            "it is not used": ({"notes.md": "team\n"}, {"AGENTS.local.md": "notes.md"}),
+            "only the optional link would show": ({"config/a.md": "team\n"}, {".claude": "config"}),
+        }
+        for name, (files, links) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                self._team_repo(repo, {"a.txt": "a\n", **files}, links)
+                (repo / ".claude" / "skills").mkdir(parents=True, exist_ok=True) if ".gitignore" in files else None
+                self.mod.adopt_repo(repo, mode="sidecar")
+                self.assertEqual(self.mod.adopt_repo(repo, update=True)["conflicts"], [])
+                self.assertEqual(self._status(repo), "")
+                self.assertTrue((repo / ".agents" / "skills" / "rpi-plan" / "SKILL.md").is_file())
+                for rel in files:
+                    self.assertEqual((repo / rel).read_text(encoding="utf-8"), files[rel])
+
+    def test_sidecar_never_updates_through_a_link_what_the_team_has_in_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, skills = Path(tmp) / "repo", Path(tmp) / "harness" / "skills"
+            (skills / "one").mkdir(parents=True)
+            (skills / "one" / "SKILL.md").write_text("first\n", encoding="utf-8")
+            self._team_repo(repo, {".claude/skills/one/SKILL.md": "first\n"}, {".agents/skills": "../.claude/skills"})
+            with mock.patch.object(self.mod, "SKILLS_SRC", skills):
+                self.mod.adopt_repo(repo, mode="sidecar")
+                (skills / "one" / "SKILL.md").write_text("second\n", encoding="utf-8")
+                self.assertTrue(any("skills/one (in Git" in i for i in self.mod.adopt_repo(repo, update=True)["conflicts"]))
+            self.assertEqual(self._status(repo), "")
+
+    def test_sidecar_leaves_the_plans_of_the_team_alone(self):
+        team = {"docs/plans/TEAM.md": "team\n", "src/a.txt": "a\n"}
+        cases = {
+            "folder": ({**team, ".agents/plans/TEAM.md": "team\n"}, {}),
+            "link": (team, {".agents/plans": "../docs/plans"}),
+        }
+        for name, (files, links) in cases.items():
+            for sparse in (False, True):
+                with self.subTest(name, sparse=sparse), tempfile.TemporaryDirectory() as tmp:
+                    repo = Path(tmp) / "repo"
+                    self._team_repo(repo, files, links)
+                    if sparse:
+                        command = ["sparse-checkout", "set", "--no-cone", "/src/"]
+                        subprocess.run(["git", "-C", str(repo), *command], check=True, capture_output=True)
+                    res = self.mod.adopt_repo(repo, mode="sidecar")
+                    self.assertNotIn("/.agents/plans/", res["excluded"])
+                    self.assertEqual(any(i.startswith(".agents/plans (in Git") for i in res["conflicts"]), sparse)
+                    self.assertEqual((repo / ".agents" / "plans").exists(), not sparse)
+                    self.assertFalse((repo / ".agents" / "plans" / "archive").exists())
+                    self.assertEqual(self._status(repo), "")
+
+    def test_git_variables_of_the_caller_are_ignored(self):
+        """Git sets them for the hooks and aliases that it runs in a worktree."""
+        with tempfile.TemporaryDirectory() as tmp:
+            main, repo = Path(tmp) / "main", Path(tmp) / "repo"
+            self._team_repo(main, {".agents/skills/rpi-plan/SKILL.md": "team\n", "sub/a.txt": "a\n"})
+            subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", str(repo)], check=True, capture_output=True)
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(main / ".git" / "worktrees" / "repo"), "GIT_PREFIX": "sub/"}):
+                self.assertTrue(self.mod.is_git_root(repo))
+                self.assertFalse(self.mod.is_git_root(repo / "sub"))
+                self.assertTrue(self.mod.is_git_tracked(repo, ".agents/skills/rpi-plan"))
+                self.assertFalse(self.mod.is_git_tracked(repo, ".agents/skills/code-review"))
+            for limit in (repo, repo / ".agents"):  # Git does not look for the repository above these
+                with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(limit)}):
+                    self.assertTrue(self.mod.is_git_tracked(repo, ".agents/skills/rpi-plan"))
+
+    def test_update_keeps_what_it_cannot_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, skills = Path(tmp) / "repo", Path(tmp) / "harness" / "skills"
+            repo.mkdir()
+            (skills / "one").mkdir(parents=True)
+            (skills / "one" / "SKILL.md").write_text("first\n", encoding="utf-8")
+            with mock.patch.object(self.mod, "SKILLS_SRC", skills):
+                self.mod.adopt_repo(repo)
+                (skills / "one" / "SKILL.md").write_text("second\n", encoding="utf-8")
+                notes = repo / ".agents" / "skills" / "one" / "notes"
+                notes.mkdir()
+                (notes / "mine.md").write_text("mine\n", encoding="utf-8")
+                try:
+                    for mode in (0o000, 0o444):  # it cannot be listed; it can be listed but not opened
+                        notes.chmod(mode)
+                        if os.access(notes, os.X_OK):
+                            self.skipTest("this user can read everything")
+                        for dry_run in (True, False):
+                            res = self.mod.adopt_repo(repo, update=True, dry_run=dry_run)
+                            self.assertTrue(any(i.startswith(".agents/skills/one (") for i in res["conflicts"]), res)
+                finally:
+                    notes.chmod(0o755)
+                self.assertEqual((notes / "mine.md").read_text(encoding="utf-8"), "mine\n")
+
+    def test_sidecar_works_next_to_a_skill_that_is_a_submodule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module, repo = Path(tmp) / "module", Path(tmp) / "repo"
+            self._team_repo(module, {"SKILL.md": "mine\n"})
+            self._team_repo(repo, {"a.txt": "a\n"})
+            add = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(module), ".agents/skills/rpi-plan"]
+            subprocess.run(["git", "-C", str(repo), *add], check=True, capture_output=True)
+            _git_commit_all(repo)
+            self.mod.adopt_repo(repo, mode="sidecar")
+            self.mod.adopt_repo(repo, update=True)
+            self.assertEqual((repo / ".agents/skills/rpi-plan/SKILL.md").read_text(encoding="utf-8"), "mine\n")
+            self.assertTrue((repo / ".agents/skills/code-review").is_dir())
+            self.assertEqual(self._status(repo), "")
+
+    def test_sidecar_leaves_a_linked_agents_md_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            old = f"{self.mod.MARKER_START}\nold\n{self.mod.MARKER_END}\n"
+            self._team_repo(repo, {"CLAUDE.md": old})
+            (repo / ".git" / "info" / "exclude").write_text("/AGENTS.md\n", encoding="utf-8")
+            try:
+                (repo / "AGENTS.md").symlink_to("CLAUDE.md")
+            except OSError:
+                self.skipTest("symlinks not available")
+            self.mod.adopt_repo(repo, mode="sidecar")
+            self.mod.adopt_repo(repo, update=True, plan_close="status-in-place")
+            self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8"), old)
+            self.assertTrue((repo / "AGENTS.local.md").is_file())
+            self.assertEqual(self._status(repo), "")
+
+    def test_sidecar_does_not_write_what_is_in_git_but_not_on_disk(self):
+        """For example, with a sparse checkout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            team = ["AGENTS.md", ".github/copilot-instructions.md", ".agents/skills/rpi-plan/SKILL.md", ".claude/skills/a/SKILL.md"]
+            self._team_repo(repo, {**dict.fromkeys(team, "team\n"), "src/a.txt": "a\n"})
+            subprocess.run(["git", "-C", str(repo), "sparse-checkout", "set", "--no-cone", "/src/"], check=True, capture_output=True)
+            self.assertFalse((repo / "AGENTS.md").exists())
+            shown = self.mod.adopt_repo(repo, mode="sidecar", adapters=["copilot"], dry_run=True)
+            res = self.mod.adopt_repo(repo, mode="sidecar", adapters=["copilot"])
+            for rel in team:
+                self.assertFalse((repo / rel).exists(), rel)
+            self.assertFalse((repo / ".claude" / "skills").is_symlink())
+            self.assertEqual(self._status(repo), "")
+            self.assertTrue((repo / "AGENTS.local.md").is_file())
+            for actions in (shown, res):
+                for rel in (".github/copilot-instructions.md", ".agents/skills/rpi-plan"):
+                    self.assertTrue(any(i.startswith(f"{rel} (in Git") for i in actions["conflicts"]), actions["conflicts"])
+
+    def test_sidecar_is_refused_when_the_team_has_the_harness_in_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._team_repo(repo, {".agents/.harness-managed.json": "{}\n"})
+            (repo / ".agents" / ".harness-managed.json").unlink()
+            with self.assertRaises(ValueError):
+                self.mod.adopt_repo(repo, mode="sidecar")
+            self.assertEqual([p.name for p in repo.iterdir() if p.name != ".git"], [".agents"])
+
+    def test_two_runs_at_once_never_mix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "AGENTS.md").write_text("# Mine\n", encoding="utf-8")
+            command = [sys.executable, str(ADOPT_PATH), str(repo)]
+            second = []
+            real = self.mod.put_text
+
+            def put_text(*args):
+                if not second:
+                    second.append(subprocess.run(command, capture_output=True, text=True))
+                real(*args)
+
+            with mock.patch.object(self.mod, "put_text", put_text):
+                self.mod.adopt_repo(repo)
+            self.assertEqual(second[0].returncode, 1)
+            self.assertIn("Another run", second[0].stderr)
+            self.assertTrue((repo / "AGENTS.md").read_text(encoding="utf-8").startswith("# Mine\n"))
+            again = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual((again.returncode, "CREATED" in again.stdout), (0, False), again.stderr)
+
+    def test_a_folder_with_the_temporary_name_is_not_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            mine = repo / self.mod.STAGING_REL / "notes.md"
+            mine.parent.mkdir(parents=True)
+            mine.write_text("mine\n", encoding="utf-8")
+            for dry_run in (True, False):
+                with self.assertRaises(ValueError):
+                    self.mod.adopt_repo(repo, dry_run=dry_run)
+            self.assertEqual(mine.read_text(encoding="utf-8"), "mine\n")
+            self.assertFalse((repo / "AGENTS.md").exists())
+
+            team = Path(tmp) / "team"
+            self._team_repo(team, {f"{self.mod.STAGING_REL}/new/a.md": "team\n"})
+            for mode in self.mod.MODES:
+                with self.assertRaises(ValueError):
+                    self.mod.adopt_repo(team, mode=mode)
+            self.assertEqual(self._status(team), "")
+
+    def test_a_read_only_harness_can_install_and_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, skills = Path(tmp) / "repo", Path(tmp) / "harness" / "skills"
+            repo.mkdir()
+            (skills / "one" / "more").mkdir(parents=True)
+            files = [skills / "one" / "SKILL.md", skills / "one" / "more" / "a.md"]
+            folders = [skills / "one" / "more", skills / "one"]
+            with mock.patch.object(self.mod, "SKILLS_SRC", skills):
+                for text in ("first\n", "second\n"):
+                    for path in folders:
+                        path.chmod(0o755)
+                    for path in files:
+                        if path.exists():
+                            path.chmod(0o644)
+                        path.write_text(text, encoding="utf-8")
+                    for path in (*files, *folders):
+                        path.chmod(path.stat().st_mode & ~0o222)
+                    with mock.patch.object(self.mod, "make_writable", side_effect=Cut), self.assertRaises(Cut):
+                        self.mod.put_directory(repo, ".agents/skills/other", skills / "one")
+                    self.assertTrue((repo / self.mod.STAGING_REL / "new").exists())
+                    self.mod.adopt_repo(repo, update=True)
+                    self.assertEqual((repo / ".agents/skills/one/more/a.md").read_text(encoding="utf-8"), text)
+                    self.assertFalse((repo / self.mod.STAGING_REL).exists())
+                    # And what a previous version installed read-only.
+                    for path in (repo / ".agents/skills/one/more", repo / ".agents/skills/one"):
+                        path.chmod(0o555)
+            for path in (*folders, repo / ".agents/skills/one/more", repo / ".agents/skills/one"):
+                path.chmod(0o755)
+
+    def test_a_failed_update_puts_the_old_version_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, skills = Path(tmp) / "repo", Path(tmp) / "harness" / "skills"
+            repo.mkdir()
+            (skills / "one").mkdir(parents=True)
+            (skills / "one" / "SKILL.md").write_text("first\n", encoding="utf-8")
+            with mock.patch.object(self.mod, "SKILLS_SRC", skills):
+                self.mod.adopt_repo(repo)
+                (skills / "one" / "SKILL.md").write_text("second\n", encoding="utf-8")
+                with mock.patch.object(Path, "replace", side_effect=PermissionError(13, "in use")):
+                    with self.assertRaises(PermissionError):
+                        self.mod.adopt_repo(repo, update=True)
+                self.assertEqual((repo / ".agents/skills/one/SKILL.md").read_text(encoding="utf-8"), "first\n")
+                self.assertIn(".agents/skills/one", self.mod.adopt_repo(repo, update=True)["updated"])
+
+    def test_files_that_cannot_be_moved_into_place_are_written_there(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "hard-links"
+            repo.mkdir()
+            (repo / "AGENTS.md").write_text("# Mine\n", encoding="utf-8")
+            try:
+                os.link(repo / "AGENTS.md", repo / "CLAUDE.md")
+            except OSError:
+                self.skipTest("hard links not available")
+            self.mod.adopt_repo(repo)
+            self.assertTrue(os.path.samefile(repo / "AGENTS.md", repo / "CLAUDE.md"))
+            self.assertIn(self.mod.MARKER_START, (repo / "CLAUDE.md").read_text(encoding="utf-8"))
+
+            results, move = [], Path.replace
+            for error in (None, errno.EXDEV, errno.EBUSY):  # .agents is on another disk, or mounted from the same one
+                repo = Path(tmp) / str(error)
+                repo.mkdir()
+                (repo / "AGENTS.md").write_text("# Mine\n", encoding="utf-8")
+                with mock.patch.object(Path, "replace", side_effect=error and OSError(error, "cannot move"), autospec=True) as moved:
+                    moved.side_effect = moved.side_effect or move
+                    self.mod.adopt_repo(repo, adapters=["claude"])
+                results.append(self._files(repo))
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0], results[2])
+
+    def test_tracked_mode_is_refused_where_git_hides_the_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, other = Path(tmp) / "repo", Path(tmp) / "other"
+            self._team_repo(repo, {"a.txt": "a\n"})
+            self.mod.adopt_repo(repo, mode="sidecar")
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(other)], check=True, capture_output=True)
+            with self.assertRaises(ValueError):
+                self.mod.adopt_repo(other, mode="tracked")
+            self.mod.adopt_repo(other)
+            self.assertEqual(self._manifest(other)["mode"], "sidecar")
+            self.assertEqual(self._status(other), "")
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ Nothing here is meant to be used as is. Write your own rules in `AGENTS.md`, and
 | `--adapters claude,cursor,copilot,opencode` | Adds a pointer file for each tool you name |
 | `--plan-close archive` or `status-in-place` | Moves finished plans to an archive, or marks them where they are |
 | `--mode sidecar` | Keeps everything out of `git status`, for shared repositories |
-| `--dry-run` | Shows every text that would be written or changed, and writes nothing |
+| `--dry-run` | Lists what would be written or changed, with the text of every rule, skill, template and pointer file, and writes nothing |
 | `--update` | Brings new versions of the block, the skills and the templates. Anything you edited is kept and listed as a conflict |
 
 Your agents follow this text with your permissions, so read it before each update:
@@ -75,7 +75,7 @@ python3 scripts/adopt.py /path/to/your-project --update --dry-run   # read the c
 python3 scripts/adopt.py /path/to/your-project --update
 ```
 
-Your projects never change by themselves: each one keeps its own copy, and `.harness-managed.json` records the last commit that wrote something in it. New skills also arrive when you run the script without `--update`.
+Your projects never change by themselves: each one keeps its own copy, and `.harness-managed.json` records the last commit that wrote something in it. New skills also arrive when you run the script without `--update`. If a run is interrupted, repeat the same command and it completes what is missing.
 
 To take the new version of something you edited, delete it and run the script again: the marked block, the skill, or the whole `.agents/templates/` folder, which is treated as one piece. For the same reason, a skill you delete comes back the next time you run it.
 

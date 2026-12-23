@@ -102,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Fail if the repository has no ROADMAP.md",
     )
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")  # consoles that are not UTF-8
     target = args.target.resolve()
     if not target.is_dir():
         print(f"[FAIL] Directory not found: {target.as_posix()}", file=sys.stderr)
@@ -113,6 +115,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] {err}", file=sys.stderr)
         return 1
     print(f"[OK] {target.as_posix()}: no problems found")
+    rmod = _load_roadmap_mod()
+    roadmap = rmod.find_roadmap(target)
+    if roadmap and (note := rmod.pointer_note(roadmap)):
+        print(f"[NOTE] {note}")
     return 0
 
 

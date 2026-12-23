@@ -29,13 +29,13 @@ python3 scripts/adopt.py /path/to/repo --mode sidecar --adapters claude,copilot
 
 The first command only shows what would change.
 
-Sidecar mode adds every file it creates to `.git/info/exclude`, a list that Git never shares. Your teammates see nothing and `git status` stays clean. Run it on the root folder of the repository.
+Sidecar mode adds every file it creates to `.git/info/exclude`, a list that Git never shares. Your teammates see nothing and `git status` stays clean. It never changes what your team already has in Git. Run it on the root folder of the repository. If Git would show the new files because they are behind a link or in a submodule, it stops before writing.
 
 If the repository already has its own `AGENTS.md`, the harness writes `AGENTS.local.md` instead and leaves the original alone. Agents do not read that file by themselves, so name your tools with `--adapters`. If a tool's file already exists, it is kept and the script tells you.
 
 Three things to know, all because of how Git treats excluded files:
 
-- All the worktrees of a repository share the same exclude list. A path hidden in one is hidden in all of them.
+- All the worktrees of a repository share the same exclude list. A path hidden in one is hidden in all of them, so a worktree uses sidecar mode too, unless its branch already has the harness in Git.
 - If your team later adds a file with the same name, such as `AGENTS.md`, `git pull` replaces yours without asking. Keep a copy of anything you edit.
 - Rules in the team's `.gitignore` that start with `!` win over the exclude list. If one of them shows a file, the script lists it as a conflict.
 

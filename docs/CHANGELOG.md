@@ -2,6 +2,30 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.4] - 2026-12-23
+
+### Added
+- `--dry-run` shows when a file gains or loses the permission to run.
+- `check-harness.py` says when a `ROADMAP.md` has no tasks and only points to another place.
+
+### Changed
+- Without `--mode`, a repository whose exclude list already hides the harness is treated as sidecar, and `--mode tracked` is refused there until those lines are deleted. This includes a new worktree of a repository that uses sidecar mode.
+- Sidecar mode stops before writing if Git would show a new file because it is behind a link, or in a submodule or another repository. An installation of an earlier version that is committed in such a repository cannot be updated in sidecar mode.
+- Two runs at the same time in one repository are refused.
+
+### Fixed
+- An installation or update that is interrupted can be repeated: it completes what is missing and remembers the mode. An `AGENTS.md` that you already had is never left half written.
+- Sidecar mode no longer changes anything that the team has in Git, including files and links that are not on disk because of a sparse checkout. What it could not create or update is listed as a conflict.
+- Sidecar mode hides `.claude/skills` only if it could create the link.
+- `--update` keeps a skill if there is something in it that cannot be read.
+- `check-harness.py` and `check-roadmap.py` work on consoles that are not UTF-8.
+
+### Known limits
+- If version 3.3 or earlier was interrupted, delete the incomplete skill or templates folder and run the script again. If it could not create the link in sidecar mode, `/.claude/skills` is still in `.git/info/exclude`: delete that line if you use that folder.
+- What an earlier version installed behind a link in sidecar mode is still visible to Git, and `--update` keeps it up to date.
+- If `.agents` is on another disk or mounted apart, or `AGENTS.md` has hard links or another owner or group, files are written in place, as in earlier versions, so an interruption could leave one incomplete.
+- In `--dry-run`, text that uses combining marks, such as Hindi or Thai, is harder to read, because those marks are shown as escapes. What is installed does not change.
+
 ## [3.3] - 2026-12-22
 
 ### Added

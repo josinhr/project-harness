@@ -1,6 +1,7 @@
 """Tests for check-roadmap.py and check-harness.py (cross-OS Windows/POSIX parity)."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,25 @@ class TestCheckScriptsParity(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_check_harness_says_when_the_roadmap_has_no_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ROADMAP.md"
+            for body, noted in (("See `docs/plan.md`.\n", True), ("## Block 1\n- [ ] task\n", False)):
+                path.write_text("# Roadmap — demo\n\n" + body, encoding="utf-8")
+                res = subprocess.run([sys.executable, str(CHECK_HARNESS), tmp], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual("has no tasks and points to another place: docs/plan.md" in res.stdout, noted)
+
+    def test_checks_work_on_a_console_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ROADMAP.md"
+            path.write_text("# Roadmap — demo\n\nSee `docs/計画.md`.\n", encoding="utf-8")
+            env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+            for command in ([str(CHECK_HARNESS), tmp], [str(CHECK_ROADMAP), str(path)]):
+                res = subprocess.run([sys.executable, *command], capture_output=True, env=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(b"points to another place", res.stdout)
 
     def test_check_harness_detects_crlf_in_shell_scripts(self):
         with tempfile.TemporaryDirectory() as tmp:

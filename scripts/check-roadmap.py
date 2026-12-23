@@ -39,6 +39,11 @@ def find_pointer(lines: list[str]) -> str | None:
     return next((match.group(0) for line in lines if (match := PLACE_RE.search(line))), None)
 
 
+def pointer_note(path: Path) -> str | None:
+    place = find_pointer(path.read_text(encoding="utf-8").splitlines())
+    return f"{path.as_posix()} has no tasks and points to another place: {place.strip('[]()`')}" if place else None
+
+
 def validate_roadmap(path: Path) -> list[str]:
     errors: list[str] = []
     display = path.as_posix()
@@ -97,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit with 0 if there is no ROADMAP.md",
     )
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")  # consoles that are not UTF-8
 
     if args.path is not None:
         target = args.path
@@ -125,11 +132,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] {err}", file=sys.stderr)
         return 1
 
-    place = find_pointer(target.read_text(encoding="utf-8").splitlines())
-    if place:
-        print(f"[OK] {target.as_posix()} has no tasks and points to another place: {place.strip('[]()`')}")
-    else:
-        print(f"[OK] {target.as_posix()} follows the ROADMAP.md format")
+    print(f"[OK] {pointer_note(target) or f'{target.as_posix()} follows the ROADMAP.md format'}")
     return 0
 
 
