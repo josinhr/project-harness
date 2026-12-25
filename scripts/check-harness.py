@@ -109,16 +109,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[FAIL] Directory not found: {target.as_posix()}", file=sys.stderr)
         return 1
 
+    rmod = _load_roadmap_mod()
     errors = check_repo(target, roadmap_if_present=not args.require_roadmap)
     if errors:
         for err in errors:
-            print(f"[FAIL] {err}", file=sys.stderr)
+            print(f"[FAIL] {rmod.visible(err)}", file=sys.stderr)
         return 1
-    print(f"[OK] {target.as_posix()}: no problems found")
-    rmod = _load_roadmap_mod()
+    print(f"[OK] {rmod.visible(target.as_posix())}: no problems found")
     roadmap = rmod.find_roadmap(target)
     if roadmap and (note := rmod.pointer_note(roadmap)):
-        print(f"[NOTE] {note}")
+        print(f"[NOTE] {rmod.visible(note)}")
     return 0
 
 

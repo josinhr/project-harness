@@ -24,6 +24,23 @@ class TestCheckScriptsParity(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
+    @unittest.skipIf(os.name == "nt", "Windows does not allow these names")
+    def test_text_of_the_repository_cannot_fake_the_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "ROADMAP.md").write_text("# Roadmap — demo\nhttps://x/\x1b]0;fake\x07\n", encoding="utf-8")
+            (repo / "a\r\x1b[2K[OK] fake\n.sh").write_bytes(b"echo\r\n")
+            for script, args in ((CHECK_ROADMAP, ["ROADMAP.md"]), (CHECK_HARNESS, ["."])):
+                res = subprocess.run([sys.executable, str(script), *args], cwd=tmp, capture_output=True, encoding="utf-8")
+                with self.subTest(script=script.name):
+                    for line in (res.stdout + res.stderr).splitlines():
+                        self.assertTrue(line.isprintable(), repr(line))
+                        self.assertTrue(line.startswith(("[OK] ROADMAP.md", "[FAIL] a\\r")), repr(line))
+            (repo / "a\r\x1b[2K[OK] fake\n.sh").unlink()
+            res = subprocess.run([sys.executable, str(CHECK_HARNESS), "."], cwd=tmp, capture_output=True, encoding="utf-8")
+            self.assertNotIn("\x1b", res.stdout)
+            self.assertIn("[NOTE]", res.stdout)
+
     def test_check_roadmap_autodetects_docs_roadmap(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "docs" / "ROADMAP.md"

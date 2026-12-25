@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-HARNESS_VERSION = "3.4.1"
+HARNESS_VERSION = "3.4.2"
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_SRC = HARNESS_ROOT / ".agents" / "skills"
 TEMPLATES_SRC = HARNESS_ROOT / "templates"
@@ -45,14 +45,18 @@ PLAN_CLOSE = ("archive", "status-in-place")
 MARKER_START = "<!-- project-harness:start -->"
 MARKER_END = "<!-- project-harness:end -->"
 BLOCK_RE = re.compile(re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END), re.DOTALL)
-POLICY_RE = re.compile(r"(\*\*Plan closure policy:\*\* )`([^`\n]*)`")
+# Any other text there is an edit: it could be instructions for your agents.
+POLICY_RE = re.compile(rf"(\*\*Plan closure policy:\*\* )`({'|'.join(PLAN_CLOSE)})`")
 CACHE_PARTS = {"__pycache__", ".pytest_cache", ".DS_Store"}
 CACHE_SUFFIXES = {".pyc", ".pyo"}
 BLANK_CHARS = set("\u115f\u1160\u2800\u3164\uffa0")  # Python calls them printable, but nothing is drawn
 KEPT = "edited locally or not installed by this script; kept"
-IN_GIT = "in Git, so sidecar mode does not change it"
+IN_GIT = "in Git or in another repository, so sidecar mode does not change it"
 # Git sets most of these for its hooks and aliases. They would make it look in another folder, or not find the repository.
 GIT_CALLER = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_CEILING_DIRECTORIES"}
+# Never download what is missing: the config of a repository that came in a .zip can name the program that does it.
+# Old versions of Git only know the first one, a list of protocols. It is random because the config can define any name.
+GIT_OFFLINE = {"GIT_ALLOW_PROTOCOL": os.urandom(16).hex(), "GIT_NO_LAZY_FETCH": "1"}
 
 
 # --- Text and hashes -------------------------------------------------------
@@ -143,7 +147,7 @@ def mode_diff(before: Path | None, after: Path | None) -> str:
 
 def directory_diff(rel: str, before: Path, after: Path) -> list[str]:
     def files(directory: Path) -> dict[str, Path]:
-        found = ((p.relative_to(directory), p) for p in directory.rglob("*") if p.is_file())
+        found = ((p.relative_to(directory), p) for p in directory.rglob("*") if p.is_file() and not p.is_symlink())
         return {
             name.as_posix(): p
             for name, p in found
@@ -151,7 +155,10 @@ def directory_diff(rel: str, before: Path, after: Path) -> list[str]:
         }
 
     old, new = files(before) if before.is_dir() else {}, files(after)
-    diffs = []
+    # Not what a link leads to: it could be a file from outside the repository.
+    links = sorted(p for p in before.rglob("*") if p.is_symlink()) if before.is_dir() else []
+    names = [(f"{rel}/{p.relative_to(before).as_posix()}", str(p.readlink())) for p in links]
+    diffs = [f"--- now/{visible(name)}\n(a link to {visible(leads)}, which is deleted)" for name, leads in names]
     for name in sorted(old.keys() | new.keys()):
         pair = old.get(name), new.get(name)
         diffs.append(file_diff(f"{rel}/{name}", *(p and p.read_bytes() for p in pair), mode_diff(*pair)))
@@ -202,7 +209,7 @@ def git(repo: Path, *args: str) -> str | None:
     if is_hidden_repo(repo):
         return None
     env = {name: value for name, value in os.environ.items() if name not in GIT_CALLER}
-    env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "1"  # .agents may be on another disk
+    env |= GIT_OFFLINE
     try:
         res = subprocess.run(["git", *DISTRUST, "-C", str(repo), *args], capture_output=True, check=False, env=env)
     except OSError:
@@ -215,12 +222,26 @@ def is_git_root(repo: Path) -> bool:
     return bool(top) and os.path.samefile(top, repo)
 
 
-def is_git_tracked(repo: Path, rel: str) -> bool:
-    """Also in a repository inside this one, or with another name because part of the path is a link."""
+def real_names(repo: Path, rel: str) -> set[Path]:
+    """Part of a path can be a link, and then Git knows it by another name."""
     path = repo / rel
-    names = {path.parent.resolve() / path.name, path.resolve()}
-    places = {(folder, name) for name in names for folder in (name.parent, repo) if folder.is_dir()}
-    return any(git(folder, "ls-files", "--error-unmatch", "--", str(name)) is not None for folder, name in places)
+    return {path.parent.resolve() / path.name, path.resolve()}
+
+
+def is_git_tracked(repo: Path, rel: str) -> bool:
+    return any(git(repo, "ls-files", "--error-unmatch", "--", str(name)) is not None for name in real_names(repo, rel))
+
+
+def is_in_other_repo(repo: Path, rel: str) -> bool:
+    """In a repository inside this one. Git is never run there: it would obey the config of that repository."""
+    root = repo.resolve()
+    parents = {parent for name in real_names(repo, rel) for parent in name.parents}
+    return any(os.path.lexists(p / ".git") for p in parents if p != root and p.is_relative_to(root))
+
+
+def is_of_the_team(repo: Path, rel: str) -> bool:
+    """Sidecar mode never changes it. What does not exist yet in another repository is refused by check_hideable()."""
+    return is_git_tracked(repo, rel) or (os.path.lexists(repo / rel) and is_in_other_repo(repo, rel))
 
 
 def check_hideable(repo: Path, paths: list[str]) -> None:
@@ -236,10 +257,9 @@ def check_hideable(repo: Path, paths: list[str]) -> None:
     entries = {folder for folder in set().union(*parents.values()) if is_entry(folder)}
     for rel in paths:
         real = (repo / rel).resolve()
-        other = any((p / ".git").exists() for p in real.parents if p != root and p.is_relative_to(root))
         direct = real == root / rel and not entries & set(parents[rel])
         ignored = direct or git(repo, "check-ignore", "--", str(real)) is not None
-        if other or not ignored:
+        if is_in_other_repo(repo, rel) or not ignored:
             raise ValueError(f"{rel} is behind a link or in another repository, so sidecar mode cannot hide it")
 
 
@@ -297,9 +317,11 @@ def check_paths(repo: Path, adapters: list[str]) -> None:
     parents += [".cursor", ".cursor/rules"] if "cursor" in adapters else []
     parents += [".github"] if "copilot" in adapters else []
     for rel in (*folders, *parents, MANIFEST_REL, STAGING_REL, "AGENTS.md", "AGENTS.local.md"):
-        path = repo / rel
-        if not path.resolve().is_relative_to(repo.resolve()):
+        path, root = repo / rel, repo.resolve()
+        if not path.resolve().is_relative_to(root):
             raise ValueError(f"{rel} points outside the repository")
+        if ".git" in (part.casefold() for part in path.resolve().relative_to(root).parts):
+            raise ValueError(f"{rel} points to the folder of Git")
         if rel in folders and path.exists() and not path.is_dir():
             raise ValueError(f"{rel} exists and is not a directory")
     staging = repo / STAGING_REL
@@ -525,8 +547,10 @@ def _adopt(
         raise ValueError(f"Already installed in {old_mode} mode. Uninstall it before changing the mode.")
     if mode == "sidecar" and not is_git_root(target_repo):
         raise ValueError("Sidecar mode needs the root folder of a Git repository")
-    if mode == "sidecar" and is_git_tracked(target_repo, MANIFEST_REL):
-        raise ValueError(f"{MANIFEST_REL} is in Git, so sidecar mode cannot use it")
+    if mode == "sidecar" and any(p.is_symlink() for p in (exclude_file(target_repo), exclude_file(target_repo).parent)):
+        raise ValueError(f"{exclude_file(target_repo)} is behind a link, and sidecar mode does not write through it")
+    if mode == "sidecar" and is_of_the_team(target_repo, MANIFEST_REL):
+        raise ValueError(f"{MANIFEST_REL} is in Git or in another repository, so sidecar mode cannot use it")
 
     if not dry_run:
         # Rehearse without writing: it finds unreadable files and wrong paths, and it tells
@@ -549,7 +573,7 @@ def _adopt(
     block = build_agents_block(plan_close or "archive")
 
     def in_git(rel: str) -> bool:
-        return mode == "sidecar" and is_git_tracked(target_repo, rel)
+        return mode == "sidecar" and is_of_the_team(target_repo, rel)
 
     # 1. Rules: AGENTS.md, or AGENTS.local.md in sidecar mode when the repo has its own AGENTS.md
     agents = target_repo / "AGENTS.md"
@@ -561,7 +585,7 @@ def _adopt(
     rules_rel = "AGENTS.local.md" if using_local_agents else "AGENTS.md"
     rules = target_repo / rules_rel
     if in_git(rules_rel):
-        raise ValueError(f"{rules_rel} is in Git, so sidecar mode cannot use it")
+        raise ValueError(f"{rules_rel} is in Git or in another repository, so sidecar mode cannot use it")
     block_sha = old.get("block_sha256")
 
     if not rules.exists():
@@ -602,7 +626,9 @@ def _adopt(
                 actions["updated"].append(f"{rules_rel} (project-harness block updated)")
             if pristine or new_block == block:
                 block_sha = hash_block(new_block)
-            if new_block == block:
+            if content.count(MARKER_START) > 1:
+                actions["conflicts"].append(f"{rules_rel} (more than one project-harness block; only the first one is checked)")
+            elif new_block == block:
                 if new_block == current:
                     actions["skipped"].append(f"{rules_rel} (up to date)")
             elif update:
@@ -725,12 +751,25 @@ def _adopt(
     elif mode == "sidecar":
         linked = CLAUDE_SKILLS_REL in created_paths
         actions["excluded"] = [e for e in plan["excluded"] if linked or e != f"/{CLAUDE_SKILLS_REL}"]
+        # A .gitignore with "!" rules wins over .git/info/exclude. Not "git status": to compare files, it runs the
+        # filters that the config names. Without a path: with one, Git ignores a .gitignore that is not on disk.
+        shown = (git(target_repo, "ls-files", "-z", "--others", "--exclude-standard") or "").split("\0")
         for path in created_paths:
-            # A .gitignore with "!" rules wins over .git/info/exclude.
-            if git(target_repo, "status", "--porcelain", "-uall", "--", path):
+            if any(name == path or (path.endswith("/") and name.startswith(path)) for name in shown):
                 actions["conflicts"].append(f"{path} (still visible to Git: a .gitignore rule shows it)")
 
     return actions
+
+
+def find_target(given: Path) -> Path:
+    """The real folder. A link in a cloned repository must not take the installation to another place."""
+    real, path = given.resolve(), Path(os.path.abspath(given))
+    for parent in path.parents:
+        if (parent / ".git").exists() and not real.is_relative_to(parent.resolve()):
+            raise ValueError(f"{given} leads to {real}, outside the repository in {parent}. To install it there, give that path")
+    if ".git" in (part.casefold() for part in real.parts) and not (real / ".git").exists():  # a worktree can be there
+        raise ValueError(f"{given} leads to {real}, in the folder of Git")
+    return real
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -751,9 +790,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Show what would change, with the text, without writing")
     args = parser.parse_args(argv)
 
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")  # consoles that are not UTF-8
+    prefix = "[DRY-RUN] " if args.dry_run else ""
     try:
+        target = find_target(args.target)
+        print(f"{prefix}Target: {visible(str(target))}", flush=True)
+        os.chdir(HARNESS_ROOT)  # Windows would run a git.exe that is in the current folder, which may be the target
         actions = adopt_repo(
-            args.target.resolve(),
+            target,
             mode=args.mode,
             adapters=[a.strip() for a in args.adapters.split(",") if a.strip()],
             dry_run=args.dry_run,
@@ -761,12 +806,9 @@ def main(argv: list[str] | None = None) -> int:
             plan_close=args.plan_close,
         )
     except (OSError, ValueError) as exc:
-        print(f"[FAIL] {exc}", file=sys.stderr)
+        print(f"[FAIL] {visible(str(exc))}", file=sys.stderr)
         return 1
 
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="backslashreplace")  # consoles that are not UTF-8
-    prefix = "[DRY-RUN] " if args.dry_run else ""
     diffs = actions.pop("diff")
     for key, items in actions.items():
         for item in items:

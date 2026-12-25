@@ -23,6 +23,19 @@ class TestExportSidecar(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = _load_export()
 
+    def test_links_in_the_output_folder_are_replaced_and_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, mine = Path(tmp, "out"), Path(tmp, "mine")
+            out.mkdir()
+            mine.write_text("mine", encoding="utf-8")
+            for name in ("project-harness-sidecar-20261201.zip", "project-harness-sidecar-20261201.zip.sha256"):
+                (out / name).symlink_to(mine)
+            for _ in range(2):
+                zip_path, sha_path, digest, _count = self.mod.export_sidecar(out, date_tag="20261201")
+                self.assertEqual(self.mod.sha256_file(zip_path), digest)
+                self.assertIn(digest, sha_path.read_text(encoding="utf-8"))
+            self.assertEqual(mine.read_text(encoding="utf-8"), "mine")
+
     def test_export_zip_and_sha256_are_clean_and_deterministic(self):
         with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
             z1, sha1, d1, c1 = self.mod.export_sidecar(Path(tmp1), date_tag="20261201")

@@ -24,6 +24,11 @@ PLACE_RE = re.compile(r"\]\([^)\s]+\)|https?://\S+|`[^`\s]*/[^`\s]*`")
 CANDIDATE_PATHS = ("docs/ROADMAP.md", "ROADMAP.md")
 
 
+def visible(text: str) -> str:
+    """Write control and invisible characters as escapes: text of the repository could fake the output."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
 def find_roadmap(repo_root: Path) -> Path | None:
     for rel in CANDIDATE_PATHS:
         candidate = repo_root / rel
@@ -129,10 +134,10 @@ def main(argv: list[str] | None = None) -> int:
     errors = validate_roadmap(target)
     if errors:
         for err in errors:
-            print(f"[FAIL] {err}", file=sys.stderr)
+            print(f"[FAIL] {visible(err)}", file=sys.stderr)
         return 1
 
-    print(f"[OK] {pointer_note(target) or f'{target.as_posix()} follows the ROADMAP.md format'}")
+    print(f"[OK] {visible(pointer_note(target) or f'{target.as_posix()} follows the ROADMAP.md format')}")
     return 0
 
 

@@ -2,6 +2,23 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.4.2] - 2026-12-25
+
+### Security
+These problems need a repository prepared to attack you. The first two can run a program on your computer. Update from any earlier version: the second one is in all of them.
+- A project that came in a `.zip`, not cloned, could use its own Git config to run a program, also with `--dry-run`. In 3.4 and 3.4.1, from any folder that the harness uses; in all versions, from its root in sidecar mode. `adopt.py` now runs Git only in the root, without filters, and does not let it download what is missing.
+- On Windows, `adopt.py` could run a `git.exe` of the target repository, also a cloned one, if you started it from that folder. It has been reproduced and fixed with the equivalent on Linux, but not tested on Windows.
+- The preview could show a file from outside the repository, through a link in an installed skill. Now it shows the link.
+- `adopt.py` refuses a path or a target that leads into the `.git` folder, a target that is a link in a repository to a place outside of it, and, in sidecar mode, a `.git/info/exclude` or `.git/info` that is a link. If `.git` itself leads to another repository, as in a worktree, sidecar mode still writes in the list of that one. It also says first which folder it works in.
+- Other text in the place of the plan closure policy is an edit of the rules, and is no longer called "up to date". A second block with the marks of the harness is reported.
+- `check-harness.py` and `check-roadmap.py` write control characters of the repository as escapes, so that they cannot fake the output.
+- `export-sidecar.py` replaces a link in the output folder instead of writing through it.
+
+### Changed
+- Sidecar mode does not change what is already in a repository inside the target one, even if that repository does not have it in Git.
+- In a partial clone, sidecar mode may not tell you that a `.gitignore` shows its files, if Git has not downloaded that `.gitignore` yet.
+- A closure policy other than `archive` or `status-in-place` counts as an edit, so `--update` keeps that block as it is.
+
 ## [3.4.1] - 2026-12-23
 
 ### Security

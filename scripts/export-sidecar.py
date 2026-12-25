@@ -80,7 +80,9 @@ def export_sidecar(
     sha_path = out_dir / f"project-harness-sidecar-{tag}.zip.sha256"
 
     payload = collect_payload_files(root)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for path in (zip_path, sha_path):
+        path.unlink(missing_ok=True)  # it could be a link to another file
+    with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
         for path in payload:
             arcname = path.relative_to(root).as_posix()
             # Fixed date and permissions keep the .zip identical on every machine
@@ -90,7 +92,8 @@ def export_sidecar(
             zf.writestr(info, path.read_bytes())
 
     digest = sha256_file(zip_path)
-    sha_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
+    with sha_path.open("x", encoding="utf-8") as fh:
+        fh.write(f"{digest}  {zip_path.name}\n")
     return zip_path, sha_path, digest, len(payload)
 
 

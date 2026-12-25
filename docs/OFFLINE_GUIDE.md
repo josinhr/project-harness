@@ -37,7 +37,7 @@ Three things to know, all because of how Git treats excluded files:
 
 - All the worktrees of a repository share the same exclude list. A path hidden in one is hidden in all of them, so a worktree uses sidecar mode too, unless its branch already has the harness in Git.
 - If your team later adds a file with the same name, such as `AGENTS.md`, `git pull` replaces yours without asking. Keep a copy of anything you edit.
-- Rules in the team's `.gitignore` that start with `!` win over the exclude list. If one of them shows a file, the script lists it as a conflict.
+- Rules in the team's `.gitignore` that start with `!` win over the exclude list. If one of them shows a file, the script lists it as a conflict. In a partial clone, it cannot if Git has not downloaded that `.gitignore` yet: look at `git status` after installing.
 
 Check your team's rules on AI tools before using it in a repository that is not yours.
 
